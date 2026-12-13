@@ -66,7 +66,7 @@ upgraded to a zero-web-data infant visual backbone.
 - **Controls & reporting:** Keep shuffled-body alignment controls at `158` and
   `630` clips; report separate curves per rung with 95% joint seed + clip CIs;
   log all-extra-inputs-removed and picture/DevBench transfer separately.
-- **Post-U6 exploration triggers:** Keep dynamic chunking and anti-collapse regularizers out of `U1–U6`; revisit [H-Net Dynamic Chunking](docs/literature/hnet_dynamic_chunking.md) (temporal event/body chunking or raw-speech scaling) and [JEPA & Anti-Collapse Cross-Modal Learning](docs/literature/jepa_anticollapse_crossmodal.md) (self-supervised cross-modal prediction to test lasting visual shaping from body) once Step U6 completes.
+- **Post-U6 exploration triggers:** Keep Phase 3 architecture, simulator, and scaling expansions out of `U1–U6`; once Step U6 completes, start from [Phase 3 Roadmap](docs/literature/phase3_roadmap.md) alongside [H-Net Dynamic Chunking](docs/literature/hnet_dynamic_chunking.md) and [JEPA & Anti-Collapse Cross-Modal Learning](docs/literature/jepa_anticollapse_crossmodal.md).
 
 ## Archived Phase 1 reference
 
