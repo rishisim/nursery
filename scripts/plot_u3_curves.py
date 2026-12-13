@@ -23,6 +23,7 @@ SEEDS = tuple(range(5))
 ARMS = ("V+G+B", "V+G", "V", "CLIP-Global", "BabyLLaVA-Nursery")
 BABY = ARMS[-1]
 SHUFFLED = "V+G+B_shuffled_body"
+SHUFFLED_GAZE = "V+G_shuffled_gaze"
 PANELS = {
     "noun": ("U1 Nouns", 4),
     "action": ("U1 Actions", 4),
@@ -144,8 +145,11 @@ def aggregate(root, property_panel):
     rows, missing = [], []
     straddling_clips = load_straddling_clips(property_panel)
     rng = np.random.default_rng(0)
-    for arm in (*ARMS, SHUFFLED):
-        for n in ((158, 630) if arm == SHUFFLED else CLIPS):
+    arms = [*ARMS, SHUFFLED]
+    if (root / SHUFFLED_GAZE).is_dir():
+        arms.append(SHUFFLED_GAZE)
+    for arm in arms:
+        for n in ((158, 630) if arm in (SHUFFLED, SHUFFLED_GAZE) else CLIPS):
             keys = [
                 ("pmi" if arm == BABY and panel not in LEXICAL_SPLITS else "as_trained", panel)
                 for panel in (*PANELS, STRADDLING)
@@ -241,7 +245,8 @@ def write_table(out, stem, rows, **metadata):
     (out / f"{stem}.json").write_text(json.dumps(dict(rows=rows, **metadata), indent=2) + "\n")
 
 
-def plot(rows, missing, out):
+def plot(rows, missing, out, *, prefix="u3", subtitle="U3  ·  Held-out word and sentence accuracy",
+         total_runs=135):
     plt.rcParams.update({
         "font.sans-serif": ["DejaVu Sans"], "font.serif": ["Georgia", "DejaVu Serif"],
         "text.color": SLATE, "axes.labelcolor": SLATE, "axes.spines.top": False,
@@ -252,8 +257,7 @@ def plot(rows, missing, out):
     fig.subplots_adjust(left=0.059, right=0.983, top=0.68, bottom=0.22, wspace=0.20)
     fig.text(0.058, 0.91, "Language acquisition by training experience",
              family="serif", fontsize=24)
-    fig.text(0.058, 0.835, "U3  ·  Held-out word and sentence accuracy",
-             color="#536673", fontsize=11)
+    fig.text(0.058, 0.835, subtitle, color="#536673", fontsize=11)
     styles = [
         (ARMS[0], "as_trained", ARMS[0], "#bd663f", "s", "-"),
         (ARMS[1], "as_trained", ARMS[1], "#208575", "o", "-"),
@@ -262,6 +266,7 @@ def plot(rows, missing, out):
         (BABY, "pmi", f"{BABY} (PMI for sentences)", "#987319", "D", "-"),
         (BABY, "raw_ll", f"{BABY} (Raw-LL)", "#987319", "v", "--"),
         (SHUFFLED, "as_trained", "Shuffled body", "#bd663f", "X", "none"),
+        (SHUFFLED_GAZE, "as_trained", "Shuffled gaze", "#208575", "o", "none"),
     ]
     lookup = {(r["arm"], r["n_clips"], r["panel"], r["scoring"]): r for r in rows}
     handles = {}
@@ -285,14 +290,15 @@ def plot(rows, missing, out):
             if np.isnan(mean).all():
                 continue
             ax.fill_between(CLIPS, low, high, color=color, alpha=0.11, linewidth=0,
-                            where=np.isfinite(low) & (arm != SHUFFLED))
+                            where=np.isfinite(low) & (~np.isin(arm, (SHUFFLED, SHUFFLED_GAZE))))
             available = np.isfinite(low)
             adjacent = np.r_[False, available[:-1]] | np.r_[available[1:], False]
-            isolated = available & (~adjacent | (arm == SHUFFLED))
+            isolated = available & (~adjacent | (arm in (SHUFFLED, SHUFFLED_GAZE)))
             ax.vlines(np.asarray(CLIPS)[isolated], low[isolated], high[isolated],
                       color=color, lw=1.25, alpha=0.7, zorder=3)
+            marker_style = dict(mfc="white", mec=color, mew=1.4) if arm == SHUFFLED_GAZE else dict(mec="white", mew=0.6)
             handle, = ax.plot(CLIPS, mean, color=color, marker=marker, ls=line,
-                              ms=5.5, mec="white", mew=0.6, lw=1.75, zorder=4)
+                              ms=5.5, lw=1.75, zorder=4, **marker_style)
             handles[name] = handle
     axes[0].set_ylabel("Accuracy")
     fig.supxlabel("Training clips (log scale)", y=0.125, fontsize=10)
@@ -305,7 +311,7 @@ def plot(rows, missing, out):
         "95% intervals resample seeds and held-out trials or source clips. Raw-LL uses seed means only and covers sentence panels.",
         color="#536673", fontsize=9,
     )
-    missing_note = f"  ·  {len(missing)} of 135 runs missing (see aggregation)." if missing else ""
+    missing_note = f"  ·  {len(missing)} of {total_runs} runs missing (see aggregation)." if missing else ""
     fig.text(
         0.058, 0.045,
         "Dotted lines mark chance. Sentence panels pool test + S8. U1 Actions uses the pooled held-out split."
@@ -313,7 +319,7 @@ def plot(rows, missing, out):
     )
     try:
         for ext in ("png", "pdf"):
-            fig.savefig(out / f"u3_acquisition_curves.{ext}", dpi=300, facecolor="white")
+            fig.savefig(out / f"{prefix}_acquisition_curves.{ext}", dpi=300, facecolor="white")
     finally:
         plt.close(fig)
 
@@ -324,17 +330,21 @@ def main():
     parser.add_argument("--out-dir", type=Path, help="Directory under the repository's outputs/")
     parser.add_argument("--property-panel", type=Path, default=PROPERTY_PANEL,
                         help="Frozen property_object.parquet with straddling clip membership")
+    parser.add_argument("--prefix", default="u3", help="Output filename prefix (default: u3)")
+    parser.add_argument("--subtitle", default="U3  ·  Held-out word and sentence accuracy",
+                        help="Subtitle shown below the figure headline")
     args = parser.parse_args()
     out = (args.out_dir or RUN_ROOT / "figures").resolve()
     if not out.is_relative_to(OUTPUTS.resolve()) or out == OUTPUTS.resolve():
         parser.error("--out-dir must be under the repository's outputs/")
     rows, missing = aggregate(args.run_root.resolve(), args.property_panel)
+    total_runs = 145 if (args.run_root.resolve() / SHUFFLED_GAZE).is_dir() else 135
     out.mkdir(parents=True, exist_ok=True)
-    write_table(out, "u3_aggregation", rows, missing_runs=missing, bootstrap_draws=N_BOOT,
+    write_table(out, f"{args.prefix}_aggregation", rows, missing_runs=missing, bootstrap_draws=N_BOOT,
                 run_root=str(args.run_root.resolve()))
-    write_table(out, "u3_sample_efficiency", sample_efficiency(rows))
-    plot(rows, missing, out)
-    print(f"U3 tables and figures written to {out}")
+    write_table(out, f"{args.prefix}_sample_efficiency", sample_efficiency(rows))
+    plot(rows, missing, out, prefix=args.prefix, subtitle=args.subtitle, total_runs=total_runs)
+    print(f"Tables and figures written to {out}")
 
 
 if __name__ == "__main__":
