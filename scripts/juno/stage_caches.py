@@ -95,8 +95,30 @@ def run_packed(runs, mirror=None):
     signal.signal(signal.SIGINT, stop_children)
     signal.signal(signal.SIGTERM, stop_children)
     job_id = os.environ["SLURM_JOB_ID"]
+    max_workers = int(os.environ.get("PACKED_MAX_WORKERS", "0"))
+    active = []
+    status = 0
+
+    def reap_finished():
+        nonlocal status
+        still_running = []
+        for task, child in active:
+            code = child.poll()
+            if code is None:
+                still_running.append((task, child))
+            elif code:
+                print(f"U3 task {task} exited with status {code}", file=sys.stderr)
+                status = 1
+        active[:] = still_running
+
     try:
         for task, train_args in runs:
+            if interrupted:
+                break
+            while max_workers > 0 and len(active) >= max_workers and not interrupted:
+                reap_finished()
+                if len(active) >= max_workers:
+                    time.sleep(1.0)
             if interrupted:
                 break
             log = Path(f"outputs/runs/u3-packed-{job_id}-task{task}.out")
@@ -105,12 +127,12 @@ def run_packed(runs, mirror=None):
                 child = subprocess.Popen([*command, *train_args], stdout=output,
                                          stderr=subprocess.STDOUT)
                 children.append((task, child))
+                active.append((task, child))
             if interrupted:
                 # A signal may have arrived before Popen returned the new child.
                 child.terminate()
 
-        status = 0
-        for task, child in children:
+        for task, child in active:
             code = child.wait()
             if code:
                 print(f"U3 task {task} exited with status {code}", file=sys.stderr)
