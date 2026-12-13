@@ -28,7 +28,7 @@ PYTHONPATH=. "$python" -B -u -m nursery.learner embed \
 
 PYTHONPATH=. "$python" -B -u -c "
 from nursery.learner.embed import embed_closeups
-embed_closeups('outputs/renders/child_gaze_closeup', '$out', device='cuda', batch=128, encoder='$encoder', grid=14)
+embed_closeups('outputs/renders/child_gaze_closeup/hybrid', '$out', device='cuda', batch=128, encoder='$encoder', grid=14)
 "
 
 PYTHONPATH=. "$python" -B -u -c "
