@@ -487,6 +487,7 @@ def evaluate_checkpoint(path, requested_arm, u2_path, pairs, vocab, nouns, devic
         language = model
     else:
         study = UnifiedEvaluation(n_clips, model.condition, device, shuffle_body=arm == SHUFFLED,
+                                  shuffle_gaze=run.get("shuffle_gaze", False),
                                   u2_path=u2_path, inputs_dir=run.get("inputs"))
         if model.language.bos != len(study.vocab) or (not embeddings_only and study.vocab != vocab):
             raise ValueError("Sensory checkpoint vocabulary differs from frozen U2")

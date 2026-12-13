@@ -87,14 +87,17 @@ def train(args):
         raise ValueError("Video-only baselines have no bag-of-words ablation")
     if args.condition == TEXT_ONLY and (u2_path is None or bow_only):
         raise ValueError("Text-Only LM requires U2 and has no retrieval ablation")
+    shuffle_gaze = getattr(args, "shuffle_gaze", False)
     if args.shuffle_body and args.condition != "V+G+B":
         raise ValueError("Shuffled body requires V+G+B")
+    if shuffle_gaze and args.condition not in ("V+G", "V+G+B"):
+        raise ValueError("Shuffled gaze requires V+G or V+G+B")
     if args.device == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("The requested MPS device is unavailable")
     out_dir = _output_directory(args.out_dir, exist_ok=False)
     if args.condition == TEXT_ONLY:
         return train_text_only(args, out_dir, u2_path)
-    study_options = dict(shuffle_body=args.shuffle_body)
+    study_options = dict(shuffle_body=args.shuffle_body, shuffle_gaze=shuffle_gaze)
     if u2_path is not None:
         study_options["u2_path"] = u2_path
     inputs_dir = getattr(args, "inputs", None)
@@ -102,8 +105,9 @@ def train(args):
         study_options["inputs_dir"] = inputs_dir
     study = UnifiedEvaluation(args.n_clips, args.condition, args.device, **study_options)
     ds, gaze, temporal, body = study.training_data(seed=args.seed)
-    run = dict(name="V+G+B_shuffled_body" if args.shuffle_body else args.condition,
-               condition=args.condition, shuffle_body=args.shuffle_body,
+    suffix = "_".join(part for part, active in (("body", args.shuffle_body), ("gaze", shuffle_gaze)) if active)
+    run = dict(name=f"{args.condition}_shuffled_{suffix}" if suffix else args.condition,
+               condition=args.condition, shuffle_body=args.shuffle_body, shuffle_gaze=shuffle_gaze,
                training_body_shuffle=study.shuffle_info, seed=args.seed, n_clips=args.n_clips,
                epochs=args.epochs)
     if inputs_dir is not None:
@@ -226,6 +230,7 @@ def main():
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--inputs", type=Path, help="Optional feature cache directory overriding protocol inputs")
     parser.add_argument("--shuffle-body", action="store_true", help="Train and evaluate with shuffled body")
+    parser.add_argument("--shuffle-gaze", action="store_true", help="Train and evaluate with shuffled gaze")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--out-dir", type=Path, required=True)
     print(json.dumps(train(parser.parse_args()), indent=2))

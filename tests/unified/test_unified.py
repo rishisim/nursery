@@ -291,3 +291,25 @@ def test_vitb16_grid14_forward_backward(inputs):
     out_b = baseline(inputs14["words"], inputs14["counts"], inputs14["video"], inputs14["frame_valid"])
     assert torch.isfinite(out_b["loss"])
     out_b["loss"].backward()
+
+
+def test_shuffle_gaze_requires_gaze_and_forwards_mode():
+    from types import SimpleNamespace
+    from nursery.unified.evaluate import UnifiedEvaluation
+
+    with pytest.raises(ValueError, match="Shuffled gaze requires V\\+G or V\\+G\\+B"):
+        UnifiedEvaluation(63, "V", "cpu", shuffle_gaze=True)
+
+    calls = {}
+    fake = SimpleNamespace(
+        device="cpu", condition="V+G", gaze_mode="shuffled",
+        protocol={"gaze": {"dropout": 0.5}},
+    )
+    gaze = SimpleNamespace(batch=lambda ids, rng, *, mode, device, dropout: calls.setdefault("gaze", mode) and {
+        "keep": torch.ones(len(ids), dtype=torch.bool)})
+    temporal = SimpleNamespace(batch=lambda model, ids, *, device, gaze_mode, keep: calls.setdefault("temporal", gaze_mode) and {})
+    ds = SimpleNamespace(Fmax=2, locs=[[0], [0, 1]])
+    UnifiedEvaluation.sensory_batch(
+        fake, None, ds, [0, 1], torch.zeros(2, 2, 197, 768), gaze, temporal, None,
+    )
+    assert calls == {"gaze": "shuffled", "temporal": "shuffled"}

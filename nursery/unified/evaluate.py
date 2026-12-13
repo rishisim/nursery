@@ -130,9 +130,12 @@ def evaluate_vp_swap(language, vocab, path, device):
 class UnifiedEvaluation(StudyEvaluation):
     """Reuse Step 9 sensory inputs and the historical U1 query path."""
 
-    def __init__(self, n_clips, condition, device, *, shuffle_body=False, u2_path=None, inputs_dir=None):
+    def __init__(self, n_clips, condition, device, *, shuffle_body=False, shuffle_gaze=False,
+                 u2_path=None, inputs_dir=None):
         if shuffle_body and condition != "V+G+B":
             raise ValueError("Shuffled body requires V+G+B")
+        if shuffle_gaze and condition not in ("V+G", "V+G+B"):
+            raise ValueError("Shuffled gaze requires V+G or V+G+B")
         protocol = read_json(STUDY / "protocol.json")
         subset = step9_subset(protocol, n_clips)
 
@@ -172,6 +175,7 @@ class UnifiedEvaluation(StudyEvaluation):
         self.word_types = {rung: self.word_types[rung] for rung in ("noun", "action")}
         self.condition, self.subset = condition, subset
         self.body_mode = "shuffled" if shuffle_body else "real"
+        self.gaze_mode = "shuffled" if shuffle_gaze else "real"
         self.include = include
         self.shuffle_info = None
         self.allowed_keys = {f"{video}|{frame}" for i, video in enumerate(videos)
@@ -244,9 +248,9 @@ class UnifiedEvaluation(StudyEvaluation):
         gaze_ctx = None
         if gaze is not None:
             dropout = self.protocol["gaze"]["dropout"] if gaze_rng is not None else 0.0
-            gaze_ctx = gaze.batch(ids, gaze_rng, device=device, dropout=dropout)
+            gaze_ctx = gaze.batch(ids, gaze_rng, mode=self.gaze_mode, device=device, dropout=dropout)
         temporal_ctx = temporal.batch(model, ids, device=device,
-                                      gaze_mode="real" if gaze_ctx is not None else "removed",
+                                      gaze_mode=self.gaze_mode if gaze_ctx is not None else "removed",
                                       keep=gaze_ctx["keep"] if gaze_ctx is not None else None)
         body_ctx = None
         if body is not None:
@@ -500,9 +504,10 @@ def main():
     shuffle_body = args.shuffle_body
     if shuffle_body is None:
         shuffle_body = checkpoint.get("run", {}).get("shuffle_body", False)
+    shuffle_gaze = checkpoint.get("run", {}).get("shuffle_gaze", False)
     study = UnifiedEvaluation(checkpoint["n_clips"], model.condition, args.device,
-                              shuffle_body=shuffle_body, u2_path=training_u2,
-                              inputs_dir=run.get("inputs"))
+                              shuffle_body=shuffle_body, shuffle_gaze=shuffle_gaze,
+                              u2_path=training_u2, inputs_dir=run.get("inputs"))
     results = study.held_out(model)
     summary = accuracy_summary(results)
     if shuffle_body:
