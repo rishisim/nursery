@@ -130,16 +130,19 @@ def evaluate_vp_swap(language, vocab, path, device):
 class UnifiedEvaluation(StudyEvaluation):
     """Reuse Step 9 sensory inputs and the historical U1 query path."""
 
-    def __init__(self, n_clips, condition, device, *, shuffle_body=False, u2_path=None):
+    def __init__(self, n_clips, condition, device, *, shuffle_body=False, u2_path=None, inputs_dir=None):
         if shuffle_body and condition != "V+G+B":
             raise ValueError("Shuffled body requires V+G+B")
         protocol = read_json(STUDY / "protocol.json")
         subset = step9_subset(protocol, n_clips)
 
-        inputs, episodes = Path(protocol["inputs"]), Path(protocol["episodes"])
+        inputs, episodes = Path(inputs_dir or protocol["inputs"]), Path(protocol["episodes"])
         caches, lut = _upstream_module("train_frame_mil").load_multi([inputs / "train_cache"])
-        if caches[0].shape[1:] != (257, 768):
-            raise ValueError("U1 requires the cached DINOv2-Base 16x16 patch grid and CLS")
+        tokens, dim = caches[0].shape[1:]
+        grid = int(round((tokens - 1) ** 0.5))
+        if dim != 768 or 1 + grid * grid != tokens:
+            raise ValueError("Unified evaluation requires cached CLS + square patch grid of width 768")
+        self.grid = grid
 
         if condition == CLIPGlobal.condition:
             caches = [cache[:, :1] for cache in caches]
@@ -158,6 +161,14 @@ class UnifiedEvaluation(StudyEvaluation):
         vocab = (read_json(subset / "vocab.json") if self.u2_rows is None else
                  _upstream_module("train").build_vocab(self.u2_rows.text, min_freq=1))
         super().__init__(STUDY, inputs, caches, lut, vocab, store, device)
+        if inputs_dir is not None:
+            self.protocol = json.loads(json.dumps(self.protocol))
+            if (inputs / "closeup_cache").is_dir():
+                self.protocol["gaze"]["closeup_cache"] = str(inputs / "closeup_cache")
+            if (inputs / "probes_cache").is_dir():
+                self.protocol["picture_panels"]["picture_test"]["cache"] = str(inputs / "probes_cache")
+            if (inputs / "konkle_cache").is_dir():
+                self.protocol["picture_panels"]["konkle_test"]["cache"] = str(inputs / "konkle_cache")
         self.word_types = {rung: self.word_types[rung] for rung in ("noun", "action")}
         self.condition, self.subset = condition, subset
         self.body_mode = "shuffled" if shuffle_body else "real"
@@ -490,7 +501,8 @@ def main():
     if shuffle_body is None:
         shuffle_body = checkpoint.get("run", {}).get("shuffle_body", False)
     study = UnifiedEvaluation(checkpoint["n_clips"], model.condition, args.device,
-                              shuffle_body=shuffle_body, u2_path=training_u2)
+                              shuffle_body=shuffle_body, u2_path=training_u2,
+                              inputs_dir=run.get("inputs"))
     results = study.held_out(model)
     summary = accuracy_summary(results)
     if shuffle_body:

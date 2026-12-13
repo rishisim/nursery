@@ -63,8 +63,11 @@ class BabyLLaVANursery(nn.Module):
             raise ValueError("Video exceeds the visual prefix position table")
         weights = frame_valid.float() / frame_valid.sum(1, keepdim=True).clamp_min(1)
         patches = torch.einsum("bf,bfpd->bpd", weights.to(video.dtype), video[:, :, 1:])
-        grid = patches.transpose(1, 2).reshape(batch, dim, 16, 16)
-        spatial = F.avg_pool2d(grid, 4, 4).flatten(2).transpose(1, 2)
+        side = int(round(patches.shape[1] ** 0.5))
+        if side * side != patches.shape[1]:
+            raise ValueError("Visual patches must form a square grid")
+        grid = patches.transpose(1, 2).reshape(batch, dim, side, side)
+        spatial = F.adaptive_avg_pool2d(grid, (4, 4)).flatten(2).transpose(1, 2)
         cls = video[:, :, 0].masked_fill(~frame_valid[..., None], 0)
         prefix = self.visual(torch.cat((spatial, cls), dim=1))
         return prefix + self.prefix_position[:16 + frames], F.pad(frame_valid, (16, 0), value=True)

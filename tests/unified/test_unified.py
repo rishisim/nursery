@@ -276,3 +276,18 @@ def test_zero_aux_weight_preserves_base_loss(inputs):
         expected = weighted_nce(logits, logits.new_ones(len(logits)))
         expected += model.lambda_gen * model.language.lm_loss(words, counts, tokens, active)
     torch.testing.assert_close(actual["loss"], expected, atol=0, rtol=0)
+
+
+def test_vitb16_grid14_forward_backward(inputs):
+    from nursery.unified.baselines import BabyLLaVANursery
+
+    inputs14 = dict(inputs, video=torch.randn(2, 2, 197, 8))
+    model = UnifiedEmbodiedLearner(8, input_dim=8, grid=14, condition="V+G+B", body_dims=DIMS)
+    out = model(**inputs14)
+    assert torch.isfinite(out["loss"])
+    out["loss"].backward()
+
+    baseline = BabyLLaVANursery(8, input_dim=8)
+    out_b = baseline(inputs14["words"], inputs14["counts"], inputs14["video"], inputs14["frame_valid"])
+    assert torch.isfinite(out_b["loss"])
+    out_b["loss"].backward()

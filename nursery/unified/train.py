@@ -97,12 +97,17 @@ def train(args):
     study_options = dict(shuffle_body=args.shuffle_body)
     if u2_path is not None:
         study_options["u2_path"] = u2_path
+    inputs_dir = getattr(args, "inputs", None)
+    if inputs_dir is not None:
+        study_options["inputs_dir"] = inputs_dir
     study = UnifiedEvaluation(args.n_clips, args.condition, args.device, **study_options)
     ds, gaze, temporal, body = study.training_data(seed=args.seed)
     run = dict(name="V+G+B_shuffled_body" if args.shuffle_body else args.condition,
                condition=args.condition, shuffle_body=args.shuffle_body,
                training_body_shuffle=study.shuffle_info, seed=args.seed, n_clips=args.n_clips,
                epochs=args.epochs)
+    if inputs_dir is not None:
+        run["inputs"] = str(inputs_dir)
     if not baseline or args.condition == CLIPGlobal.condition:
         run["lambda_gen"] = args.lambda_gen
     if not baseline:
@@ -125,7 +130,8 @@ def train(args):
     else:
         model_args = dict(vocab_size=len(study.vocab), body_dims=study.body_dims,
                           condition=args.condition, lambda_gen=args.lambda_gen,
-                          aux_weight=args.aux_weight, tau_m=args.tau_m, bow_only=bow_only)
+                          aux_weight=args.aux_weight, tau_m=args.tau_m, bow_only=bow_only,
+                          grid=study.grid)
         model = UnifiedEmbodiedLearner(**model_args).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=study.protocol["lr"],
                                   weight_decay=study.protocol["weight_decay"])
@@ -218,6 +224,7 @@ def main():
     parser.add_argument("--u2", nargs="?", const=U2_FROZEN, type=Path)
     parser.add_argument("--bow-only", action="store_true")
     parser.add_argument("--batch-size", type=int)
+    parser.add_argument("--inputs", type=Path, help="Optional feature cache directory overriding protocol inputs")
     parser.add_argument("--shuffle-body", action="store_true", help="Train and evaluate with shuffled body")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--out-dir", type=Path, required=True)
