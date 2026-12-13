@@ -245,13 +245,15 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64,
     for key, path in paths.items():
         image_digest.update(json.dumps([*key, sha(path)], separators=(",", ":")).encode() + b"\n")
     upstream = _upstream_module("embed_regions")
+    rev = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                         capture_output=True, text=True)
+    execution_revision = rev.stdout.strip() if rev.returncode == 0 else "unknown"
     provenance = {"episodes": str(episodes), "encoder": encoder,
                   "frames_sha256": sha(table_path),
                   "ordered_images_sha256": image_digest.hexdigest(), "grid": grid, "cls": True,
                   "source_sha256": {str(p): sha(p) for p in
                                     (Path(__file__).resolve(), Path(upstream.__file__).resolve())},
-                  "execution_revision": subprocess.check_output(
-                      ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()}
+                  "execution_revision": execution_revision}
     if pinned_dinov2:
         model_hashes = {name: sha(snapshot / name) for name in
                         ("config.json", "preprocessor_config.json", "model.safetensors")}
