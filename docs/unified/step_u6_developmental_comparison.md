@@ -56,3 +56,15 @@ cognitive science:
    `BabyLLaVA-Nursery`.
 3. **DevBench Accuracy & Model–Human Similarity Comparison:** Side-by-side
    transfer readout alongside Konkle picture accuracy.
+
+## Post-U6 / Phase 3 Exploration Trigger
+
+Once U6 closes out Phase 2's locked fairness curves, revisit
+[H-Net Dynamic Chunking](../literature/hnet_dynamic_chunking.md) to explore:
+
+- Replacing the single center readout (`states[:, 5]`) in `TemporalVideoStream`
+  and `BodyStream` with a lightweight 1D Dynamic Chunking layer for
+  variable-length event/motor-primitive segmentation (especially if paired with
+  self-supervised pretraining on BabyView video).
+- End-to-end 1D H-Net chunking on raw speech/phoneme streams if Nursery scales
+  beyond the 63–630 clip closed-word regime.

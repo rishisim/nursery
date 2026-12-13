@@ -1,6 +1,6 @@
 # Step U5: Zero-Web-Data Visual Backbone (`mcxfrank/babyview-dino-vitb16`)
 
-Status: **design blueprint, pending Hugging Face approval for `mcxfrank/babyview-dino-vitb16`.**
+Status: **unblocked (HF access granted 2026-12-09), ready to build.**
 Context: [CONTEXT.md](CONTEXT.md).
 
 ## Objective

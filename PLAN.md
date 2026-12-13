@@ -42,12 +42,12 @@ upgraded to a zero-web-data infant visual backbone.
 
 | Step | Blueprint | Focus & Expected Figure(s) | Status |
 |---|---|---|---|
-| **U1** | [Unified learner](docs/unified/step_u1_unified_learner.md) | Build `nursery/unified/` (3 aligned 512-d streams, zero-init cross-modal MHSA, 2L Causal Transformer, Modality Gate `g(T)`, dual InfoNCE + LM heads); verify parity vs. Step 9 with **zero post-hoc `body_weight` sweep**. *Figures: parity curve + 3D Sensory Routing Simplex.* | Ready to build |
-| **U2** | [Compositional sentences & VP-Swap](docs/unified/step_u2_compositional_sentences.md) | Tier A compositional sentences from existing GRAB events (action + object + property/hand + negation) + text-only **Embodied VP-Swap**. *Figures: 3-rung dissociation + VP-Swap bar chart + updated 3D simplex.* | Blueprint locked |
-| **U3** | [Fair baselines & flagship curves](docs/unified/step_u3_fair_baselines.md) | Fair video-only **`CLIP-Global`** and **`BabyLLaVA-Nursery`** (optional `Flamingo-Lite`) on identical clips, backbone, and 2L Transformer capacity. *Figures: flagship 4-curve plot (`V+G+B`, `V+G`, `V`, `Other architectures`) per rung.* | Blueprint locked |
-| **U4** | [Grammar, fluency & shaping](docs/unified/step_u4_generative_and_grammar.md) | Minimal-pair grammaticality, grounded caption fluency, and body-removed visual transfer (MHSA-on vs. MHSA-off). *Figures: grammar/fluency scorecard + 3D Embedding Trajectory across epochs.* | Blueprint locked |
-| **U5** | [BabyView visual backbone](docs/unified/step_u5_babyview_backbone.md) | Swap cached `dinov2-base` for Stanford's zero-web-data [`mcxfrank/babyview-dino-vitb16`](https://huggingface.co/collections/mcxfrank/babyview-dino-models) once HF access is approved; run final zero-web-data flagship curves. *Figures: final flagship curves + 3D Experience × Alignment × Accuracy surface.* | Pending HF approval |
-| **U6** | [Developmental comparison](docs/unified/step_u6_developmental_comparison.md) | **Wordbank AoA** (acquisition order correlation + vocabulary growth acceleration) and **DevBench** (overlapping lexical + THINGS human similarity). *Figures: Mastery vs. Wordbank AoA scatter + Vocabulary Growth Acceleration curve.* | Blueprint locked |
+| **U1** | [Unified learner](docs/unified/step_u1_unified_learner.md) | Build `nursery/unified/` (3 aligned 512-d streams, 2L Causal Transformer, Per-Word Unified Soft-MIL, dual InfoNCE + LM heads); verify parity vs. Step 9 with **zero post-hoc `body_weight` sweep**. *Figures: parity curve + 3D Sensory Routing Simplex.* | Completed & locked (`79c77f05`) |
+| **U2** | [Compositional sentences & VP-Swap](docs/unified/step_u2_compositional_sentences.md) | Tier A compositional sentences from existing GRAB events (Action+Object, Property+Object, 2-Object Negation) + exploratory **Embodied VP-Swap**. *Figures: 3-rung dissociation + 3D simplex.* | Completed & locked (`b69091fb`) |
+| **U3** | [Fair baselines & flagship curves](docs/unified/step_u3_fair_baselines.md) | Fair video-only **`CLIP-Global`** and **`BabyLLaVA-Nursery`** across `63–630` clips (135 runs, 5 seeds). *Figures: flagship 4-curve plot (`V+G+B`, `V+G`, `V`, `Other architectures`) per rung.* | Completed & locked (`da1d13e7`) |
+| **U4** | [Grammar, fluency & shaping](docs/unified/step_u4_generative_and_grammar.md) | Prompted grounded completion, Nursery-BLiMP minimal-pair grammaticality, perplexity, and body-removed transfer (30 locked 630-clip checkpoints). *Figures: grammar/fluency scorecard + 3D action trajectory.* | Completed & locked (`685a2e24`) |
+| **U5** | [BabyView visual backbone](docs/unified/step_u5_babyview_backbone.md) | Swap cached `dinov2-base` for Stanford's zero-web-data [`mcxfrank/babyview-dino-vitb16`](https://huggingface.co/collections/mcxfrank/babyview-dino-models); run final zero-web-data flagship curves. *Figures: final flagship curves + 3D Experience × Alignment × Accuracy surface.* | Unblocked — ready to build (HF approved Dec 9, 2026) |
+| **U6** | [Developmental comparison](docs/unified/step_u6_developmental_comparison.md) | **Wordbank AoA prediction** (per Mike Frank's Dec 9 `Aoapred` feedback + vocabulary growth acceleration) and **DevBench** (overlapping lexical + THINGS human similarity). *Figures: Mastery vs. Wordbank AoA + Vocabulary Growth Acceleration.* | Blueprint locked |
 
 ## Decisions to keep consistent
 
@@ -66,6 +66,7 @@ upgraded to a zero-web-data infant visual backbone.
 - **Controls & reporting:** Keep shuffled-body alignment controls at `158` and
   `630` clips; report separate curves per rung with 95% joint seed + clip CIs;
   log all-extra-inputs-removed and picture/DevBench transfer separately.
+- **Post-U6 exploration triggers:** Keep dynamic chunking and anti-collapse regularizers out of `U1–U6`; revisit [H-Net Dynamic Chunking](docs/literature/hnet_dynamic_chunking.md) (temporal event/body chunking or raw-speech scaling) and [JEPA & Anti-Collapse Cross-Modal Learning](docs/literature/jepa_anticollapse_crossmodal.md) (self-supervised cross-modal prediction to test lasting visual shaping from body) once Step U6 completes.
 
 ## Archived Phase 1 reference
 
