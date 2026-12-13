@@ -177,6 +177,16 @@ def main():
 
     study = STUDY.resolve(strict=True)
     protocol = json.loads((study / "protocol.json").read_text())
+    inputs_override = os.environ.get("INPUTS_DIR")
+    if inputs_override:
+        base = Path(inputs_override).resolve(strict=True)
+        protocol["inputs"] = str(base)
+        if (base / "closeup_cache").is_dir():
+            protocol["gaze"]["closeup_cache"] = str(base / "closeup_cache")
+        if (base / "probes_cache").is_dir():
+            protocol["picture_panels"]["picture_test"]["cache"] = str(base / "probes_cache")
+        if (base / "konkle_cache").is_dir():
+            protocol["picture_panels"]["konkle_test"]["cache"] = str(base / "konkle_cache")
     cache_dirs = [(Path(protocol["inputs"]) / "train_cache", Path("inputs/train_cache"))]
     if conditions & {"V+G", "V+G+B"}:
         cache_dirs.append((Path(protocol["gaze"]["closeup_cache"]), Path("closeup_cache")))
