@@ -13,12 +13,13 @@ export HF_HOME=/work/dal503972/.cache/huggingface
 export TRITON_CACHE_DIR=/work/dal503972/.cache/triton
 export XDG_CACHE_HOME=/work/dal503972/.cache
 export TORCHINDUCTOR_CACHE_DIR=/work/dal503972/.cache/inductor
+export PYTHONPATH="$PWD:/work/dal503972/.cache/torchvision_overlay"
 
 python=.external/cue-env/bin/python
 out=outputs/features/babyview_vitb16
 encoder=mcxfrank/babyview-dino-vitb16
 
-PYTHONPATH=. "$python" -B -u -m nursery.learner embed \
+"$python" -B -u -m nursery.learner embed \
     --episodes outputs/renders/clean_856 \
     --output "$out" \
     --device cuda \
@@ -26,12 +27,12 @@ PYTHONPATH=. "$python" -B -u -m nursery.learner embed \
     --grid 14 \
     --encoder "$encoder"
 
-PYTHONPATH=. "$python" -B -u -c "
+"$python" -B -u -c "
 from nursery.learner.embed import embed_closeups
 embed_closeups('outputs/renders/child_gaze_closeup/hybrid', '$out', device='cuda', batch=128, encoder='$encoder', grid=14)
 "
 
-PYTHONPATH=. "$python" -B -u -c "
+"$python" -B -u -c "
 import numpy as np
 from pathlib import Path
 out = Path('$out')
