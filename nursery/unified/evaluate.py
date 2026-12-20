@@ -127,15 +127,64 @@ def evaluate_vp_swap(language, vocab, path, device):
     return results
 
 
+class NoisyGaze:
+    """Wrap GazeData with deterministic off-target distractor swaps and point jitter.
+
+    Distractor swaps replace (point, valid, closeup) together with a same-partition
+    donor moment; Gaussian jitter perturbs the 2D Gaussian steering point clamped
+    to [0, 1] (pre-extracted close-up crops cannot be re-cropped from cached features).
+    """
+
+    def __init__(self, base, *, distractor_prob=0.0, jitter_std=0.0, seed=0):
+        if not 0.0 <= distractor_prob <= 1.0:
+            raise ValueError("gaze distractor_prob must lie in [0, 1]")
+        if jitter_std < 0.0:
+            raise ValueError("gaze jitter_std must be nonnegative")
+        self.base = base
+        self.distractor_prob = float(distractor_prob)
+        self.jitter_std = float(jitter_std)
+        rng = np.random.default_rng(seed)
+        self.swap_mask = rng.random(len(base.centers)) < self.distractor_prob
+        self.jitter = (
+            rng.normal(0.0, self.jitter_std, size=base.points.shape).astype(np.float32)
+            if self.jitter_std > 0.0
+            else None
+        )
+
+    def batch(self, indices, generator=None, *, mode="real", dropout=0.0, device="cpu", keep=None):
+        if mode != "real":
+            return self.base.batch(indices, generator, mode=mode, dropout=dropout, device=device, keep=keep)
+        indices = np.asarray(indices, dtype=np.int64)
+        real_ctx = self.base.batch(indices, generator, mode="real", dropout=dropout, device=device, keep=keep)
+        if self.distractor_prob > 0.0:
+            swap = torch.as_tensor(self.swap_mask[indices], device=device)
+            if swap.any():
+                shuf_ctx = self.base.batch(
+                    indices, None, mode="shuffled", dropout=0.0, device=device, keep=real_ctx["keep"]
+                )
+                real_ctx["gaze_point"] = torch.where(swap[:, None, None], shuf_ctx["gaze_point"], real_ctx["gaze_point"])
+                real_ctx["gaze_valid"] = torch.where(swap[:, None], shuf_ctx["gaze_valid"], real_ctx["gaze_valid"])
+                if "closeup" in real_ctx and "closeup" in shuf_ctx:
+                    real_ctx["closeup"] = torch.where(swap[:, None, None], shuf_ctx["closeup"], real_ctx["closeup"])
+        if self.jitter is not None:
+            delta = torch.as_tensor(self.jitter[indices], device=device)
+            jittered = (real_ctx["gaze_point"] + delta).clamp(0.0, 1.0)
+            real_ctx["gaze_point"] = torch.where(real_ctx["gaze_valid"][..., None], jittered, real_ctx["gaze_point"])
+        return real_ctx
+
+
 class UnifiedEvaluation(StudyEvaluation):
     """Reuse Step 9 sensory inputs and the historical U1 query path."""
 
     def __init__(self, n_clips, condition, device, *, shuffle_body=False, shuffle_gaze=False,
+                 gaze_distractor_prob=0.0, gaze_jitter_std=0.0, gaze_noise_seed=0,
                  u2_path=None, inputs_dir=None):
         if shuffle_body and condition != "V+G+B":
             raise ValueError("Shuffled body requires V+G+B")
         if shuffle_gaze and condition not in ("V+G", "V+G+B"):
             raise ValueError("Shuffled gaze requires V+G or V+G+B")
+        if (gaze_distractor_prob > 0.0 or gaze_jitter_std > 0.0) and condition not in ("V+G", "V+G+B"):
+            raise ValueError("Noisy gaze requires V+G or V+G+B")
         protocol = read_json(STUDY / "protocol.json")
         subset = step9_subset(protocol, n_clips)
 
@@ -176,6 +225,9 @@ class UnifiedEvaluation(StudyEvaluation):
         self.condition, self.subset = condition, subset
         self.body_mode = "shuffled" if shuffle_body else "real"
         self.gaze_mode = "shuffled" if shuffle_gaze else "real"
+        self.gaze_distractor_prob = float(gaze_distractor_prob)
+        self.gaze_jitter_std = float(gaze_jitter_std)
+        self.gaze_noise_seed = int(gaze_noise_seed)
         self.include = include
         self.shuffle_info = None
         self.allowed_keys = {f"{video}|{frame}" for i, video in enumerate(videos)
@@ -186,7 +238,15 @@ class UnifiedEvaluation(StudyEvaluation):
         self.timeline = {video: i for i, video in enumerate(videos)}, clip
 
     def gaze_data(self, rows, **kwargs):
-        return _gaze_data(self.protocol, rows, self.lut, "video_gaze", **kwargs)
+        base = _gaze_data(self.protocol, rows, self.lut, "video_gaze", **kwargs)
+        if self.gaze_distractor_prob > 0.0 or self.gaze_jitter_std > 0.0:
+            return NoisyGaze(
+                base,
+                distractor_prob=self.gaze_distractor_prob,
+                jitter_std=self.gaze_jitter_std,
+                seed=self.gaze_noise_seed,
+            )
+        return base
 
     def temporal_data(self, rows, *, allowed_keys=None):
         adapter = TemporalVideoData(rows, self.caches, self.lut, self.timeline,
@@ -505,9 +565,14 @@ def main():
     if shuffle_body is None:
         shuffle_body = checkpoint.get("run", {}).get("shuffle_body", False)
     shuffle_gaze = checkpoint.get("run", {}).get("shuffle_gaze", False)
-    study = UnifiedEvaluation(checkpoint["n_clips"], model.condition, args.device,
-                              shuffle_body=shuffle_body, shuffle_gaze=shuffle_gaze,
-                              u2_path=training_u2, inputs_dir=run.get("inputs"))
+    study = UnifiedEvaluation(
+        checkpoint["n_clips"], model.condition, args.device,
+        shuffle_body=shuffle_body, shuffle_gaze=shuffle_gaze,
+        gaze_distractor_prob=run.get("gaze_distractor_prob", 0.0),
+        gaze_jitter_std=run.get("gaze_jitter_std", 0.0),
+        gaze_noise_seed=run.get("gaze_noise_seed", checkpoint.get("seed", 0) + 3000),
+        u2_path=training_u2, inputs_dir=run.get("inputs"),
+    )
     results = study.held_out(model)
     summary = accuracy_summary(results)
     if shuffle_body:

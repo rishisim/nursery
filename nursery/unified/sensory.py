@@ -12,14 +12,20 @@ from nursery.learner.losses import soft_pool
 from nursery.learner.video_only import TemporalVideoEncoder
 
 
+GAZE_ABLATIONS = ("full", "gaussian_only", "closeup_only")
+
+
 class StaticVisionGaze(nn.Module):
     """Soft-MIL over DINO CLS, patches and optional shared-projection close-ups."""
 
     tau = 0.1
     sigma = 0.15
 
-    def __init__(self, input_dim, grid):
+    def __init__(self, input_dim, grid, gaze_ablation="full"):
         super().__init__()
+        if gaze_ablation not in GAZE_ABLATIONS:
+            raise ValueError(f"Unknown gaze ablation: {gaze_ablation}")
+        self.gaze_ablation = gaze_ablation
         self.project = nn.Sequential(nn.LayerNorm(input_dim), nn.Dropout(0.1),
                                      nn.Linear(input_dim, 512))
         axis = (torch.arange(grid, dtype=torch.float32) + 0.5) / grid
@@ -50,12 +56,19 @@ class StaticVisionGaze(nn.Module):
             point = gaze["gaze_point"].masked_fill(~valid[..., None], 0)
             closeup = gaze["closeup"].masked_fill(~valid[..., None], 0)
 
+        use_gaussian = self.gaze_ablation != "closeup_only"
+        use_closeup = self.gaze_ablation != "gaussian_only"
+        valid_point = valid if use_gaussian else torch.zeros_like(valid)
+        valid_closeup = valid if use_closeup else torch.zeros_like(valid)
+        if not use_closeup:
+            closeup = video.new_zeros((*frame_valid.shape, video.shape[-1]))
+
         frame_mass = -frame_valid.sum(1, keepdim=True).log()
         sharp_mass = frame_mass - math.log(2)
-        main_mass = torch.where(valid, sharp_mass, frame_mass)
-        main_prior = self.frame_prior(point, valid) + main_mass[..., None]
+        main_mass = torch.where(valid_closeup, sharp_mass, frame_mass)
+        main_prior = self.frame_prior(point, valid_point) + main_mass[..., None]
         main_prior = main_prior.masked_fill(~frame_valid[..., None], -torch.inf)
-        sharp_prior = sharp_mass.expand_as(valid).masked_fill(~valid, -torch.inf)
+        sharp_prior = sharp_mass.expand_as(valid_closeup).masked_fill(~valid_closeup, -torch.inf)
         log_prior = torch.cat((main_prior, sharp_prior[..., None]), -1).flatten(1)
 
         video = video.masked_fill(~frame_valid[..., None, None], 0)

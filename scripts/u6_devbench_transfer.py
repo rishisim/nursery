@@ -19,7 +19,7 @@ from PIL import Image
 from transformers import AutoImageProcessor, AutoModel
 
 from nursery.learner import _upstream_module
-from nursery.unified.evaluate import STUDY, U2_FROZEN, load_checkpoint, sentence_inputs, step9_subset
+from nursery.unified.evaluate import STUDY, U2_FROZEN, choice_credits, load_checkpoint, sentence_inputs, step9_subset
 from nursery.unified.u2_data import training_rows
 
 CONDITIONS = ["V+G+B", "V+G", "V", "CLIP-Global", "BabyLLaVA-Nursery"]
@@ -142,6 +142,106 @@ def score_images_against_words(
     return all_scores.gather(1, idx_t)
 
 
+def build_konkle_w2i_trials(
+    konkle_items: list[tuple[Path, str]],
+    konkle_cats: list[str],
+    seed: int = 1,
+) -> list[tuple[str, list[int]]]:
+    """Build deterministic 1-word -> 4-image Konkle trials (slot 0 is target image).
+
+    Follows Frank et al. (Oct 2026) directionality: given a target word, choose the
+    matching image from 1 target + 3 images drawn from 3 distinct distractor categories.
+    """
+    cat_to_rows: dict[str, list[int]] = {}
+    for idx, (_, cat) in enumerate(konkle_items):
+        cat_to_rows.setdefault(cat, []).append(idx)
+    rng = np.random.default_rng(seed)
+    trials: list[tuple[str, list[int]]] = []
+    for target_idx, (_, cat) in enumerate(konkle_items):
+        pool = [c for c in konkle_cats if c != cat]
+        distractor_cats = rng.choice(pool, size=3, replace=False).tolist()
+        distractor_imgs = [int(rng.choice(cat_to_rows[d])) for d in distractor_cats]
+        trials.append((cat, [target_idx, *distractor_imgs]))
+    return trials
+
+
+@torch.no_grad()
+def score_words_against_images(
+    model,
+    condition: str,
+    img_tokens: torch.Tensor,
+    word_image_trials: list[tuple[str, list[int]]],
+    vocab: dict[str, int],
+    device: str,
+) -> torch.Tensor:
+    """Score 1-word -> K-image trials -> [N_trials, K] tensor (slot 0 is target)."""
+    video = img_tokens.unsqueeze(1).to(device=device, dtype=torch.float32)  # [N_imgs, 1, T, 768]
+    frame_valid = torch.ones((len(video), 1), dtype=torch.bool, device=device)
+    k = len(word_image_trials[0][1])
+
+    if condition == "BabyLLaVA-Nursery":
+        # By Bayes rule, P(img | word) \propto P(word | img) across candidate images for fixed word.
+        prefix = model.encode_sensory(video, frame_valid)
+        needed_by_img: dict[int, set[str]] = {}
+        for word, img_idxs in word_image_trials:
+            for idx in img_idxs:
+                needed_by_img.setdefault(idx, set()).add(word)
+        score_lookup: dict[tuple[int, str], float] = {}
+        for idx, words in needed_by_img.items():
+            word_list = sorted(words)
+            q_ids = torch.tensor([vocab[w] for w in word_list], device=device, dtype=torch.long)
+            p_i = (prefix[0][idx : idx + 1], prefix[1][idx : idx + 1])
+            vals = model.score_words(p_i, q_ids, ()).squeeze(0).cpu().tolist()
+            for w, v in zip(word_list, vals):
+                score_lookup[(idx, w)] = float(v)
+        out = torch.tensor(
+            [[score_lookup[(idx, word)] for idx in img_idxs] for word, img_idxs in word_image_trials],
+            dtype=torch.float32,
+        )
+        return out
+
+    if condition in ("V+G+B", "V+G", "V"):
+        sensory = model.encode_sensory(video, frame_valid, remove_extras=True)
+    else:
+        sensory = model.encode_sensory(video, frame_valid)
+
+    unique_words = sorted({word for word, _ in word_image_trials})
+    w_to_idx = {w: idx for idx, w in enumerate(unique_words)}
+    w_vecs = encode_single_words(model, unique_words, vocab, device)  # [U, 512]
+    all_scores = model.score(sensory, w_vecs).cpu()  # [N_imgs, U]
+
+    word_idxs = torch.tensor([w_to_idx[w] for w, _ in word_image_trials], dtype=torch.long)
+    img_idxs = torch.tensor([idxs for _, idxs in word_image_trials], dtype=torch.long)  # [N_trials, K]
+    return all_scores[img_idxs, word_idxs.unsqueeze(1).expand(-1, k)]
+
+
+@torch.no_grad()
+def score_konkle_both_directions(
+    model,
+    condition: str,
+    konkle_embs: torch.Tensor,
+    konkle_choices: list[list[str]],
+    konkle_w2i_trials: list[tuple[str, list[int]]],
+    vocab: dict[str, int],
+    device: str,
+) -> dict[str, float]:
+    """Evaluate gaze-free Konkle transfer in both 1-image->4-word and 1-word->4-image directions."""
+    i2w_scores = score_images_against_words(model, condition, konkle_embs, konkle_choices, vocab, device).cpu().numpy()
+    w2i_scores = score_words_against_images(model, condition, konkle_embs, konkle_w2i_trials, vocab, device).cpu().numpy()
+    i2w_known = np.ones(len(i2w_scores), dtype=bool)
+    w2i_known = np.ones(len(w2i_scores), dtype=bool)
+    i2w_credits = choice_credits(i2w_scores, i2w_known, correct=0)
+    w2i_credits = choice_credits(w2i_scores, w2i_known, correct=0)
+    i2w_ties = int(np.sum(np.isclose(i2w_scores, i2w_scores.max(axis=1, keepdims=True), rtol=0, atol=1e-6).sum(axis=1) > 1))
+    w2i_ties = int(np.sum(np.isclose(w2i_scores, w2i_scores.max(axis=1, keepdims=True), rtol=0, atol=1e-6).sum(axis=1) > 1))
+    return {
+        "konkle_acc": float(i2w_credits.mean() * 100.0),
+        "konkle_w2i_acc": float(w2i_credits.mean() * 100.0),
+        "konkle_i2w_ties": i2w_ties,
+        "konkle_w2i_ties": w2i_ties,
+    }
+
+
 @torch.no_grad()
 def encode_static_images(model, condition: str, img_tokens: torch.Tensor, device: str) -> torch.Tensor:
     """Extract unit-normalized static visual representation [B, D] with extras removed."""
@@ -179,6 +279,7 @@ def main() -> None:
     konkle_cats = sorted(gen["config"]["konkle"]["categories"])
 
     # 1. Stage Konkle 60-object images (deterministic 5 images/cat, deterministic 4-choice foils)
+    #    Keep rng seed=0 untouched for legacy 1-image->4-word trials; use seed=1 for 1-word->4-image.
     konkle_items: list[tuple[Path, str]] = []
     for cat in konkle_cats:
         cat_dir = args.konkle_root / cat
@@ -192,6 +293,7 @@ def main() -> None:
         pool = [c for c in konkle_cats if c != cat]
         foils = rng.choice(pool, size=3, replace=False).tolist()
         konkle_choices.append([cat, *foils])
+    konkle_w2i_trials = build_konkle_w2i_trials(konkle_items, konkle_cats, seed=1)
 
     # 2. Download & parse DevBench LWL (matching trials) + human.csv
     lwl_man_path = download_cached(f"{DEVBENCH_RAW}/assets/lex-lwl/manifest.csv", cache_dir / "lwl_manifest.csv")
@@ -284,9 +386,12 @@ def main() -> None:
                 f"Vocab size mismatch for {ckpt_path}: {len(vocab) + 2} vs {model.language.word.num_embeddings}"
             )
 
-            # Konkle 4-choice
-            k_scores = score_images_against_words(model, cond, konkle_embs, konkle_choices, vocab, args.device)
-            k_acc = float((k_scores.argmax(dim=1) == 0).float().mean().item() * 100.0)
+            # Konkle 4-choice in both directions (legacy 1-image->4-words + Frank et al. 1-word->4-images)
+            k_res = score_konkle_both_directions(
+                model, cond, konkle_embs, konkle_choices, konkle_w2i_trials, vocab, args.device
+            )
+            k_acc = k_res["konkle_acc"]
+            k_w2i_acc = k_res["konkle_w2i_acc"]
 
             # DevBench LWL 2-choice (target vs distractor)
             lwl_choices = [[m["target"]] for m in lwl_matched]
@@ -319,6 +424,9 @@ def main() -> None:
                 "condition": cond,
                 "seed": seed,
                 "konkle_acc": k_acc,
+                "konkle_w2i_acc": k_w2i_acc,
+                "konkle_i2w_ties": k_res["konkle_i2w_ties"],
+                "konkle_w2i_ties": k_res["konkle_w2i_ties"],
                 "lwl_acc": lwl_acc,
                 "lwl_human_rho": lwl_human_rho,
                 "things_lex_rho": things_lex_rho,
@@ -338,14 +446,21 @@ def main() -> None:
         "counts": {
             "konkle_categories": len(konkle_cats),
             "konkle_trials": len(konkle_items),
+            "konkle_w2i_trials": len(konkle_w2i_trials),
             "lwl_trials": len(lwl_matched),
             "lwl_unique_nouns": len({m["target"] for m in lwl_matched}),
             "things_lex_nouns": len(things_words),
             "things_vis_nouns": len(vis_things_cats),
         },
+        "konkle_protocol": {
+            "konkle_acc": "1-image->4-words (legacy nursery direction, foil rng seed=0, split-credit ties atol=1e-6)",
+            "konkle_w2i_acc": "1-word->4-images (Frank et al. Oct 2026 direction, distractor rng seed=1, split-credit ties atol=1e-6)",
+            "babyllava_w2i_note": "Scored via log P(word | img) across the 4 candidate images (prior P(word) cancels for a fixed word).",
+            "extras_removed": True,
+        },
         "conditions": {},
     }
-    metrics_keys = ["konkle_acc", "lwl_acc", "lwl_human_rho", "things_lex_rho", "things_vis_rho"]
+    metrics_keys = ["konkle_acc", "konkle_w2i_acc", "lwl_acc", "lwl_human_rho", "things_lex_rho", "things_vis_rho"]
     for cond in CONDITIONS:
         c_rows = [r for r in seed_rows if r["condition"] == cond]
         summary["conditions"][cond] = {}
@@ -364,7 +479,10 @@ def main() -> None:
     for cond in CONDITIONS:
         c = summary["conditions"][cond]
         print(
-            f"  {cond:18s} | Konkle={c['konkle_acc']['mean']:.1f}±{c['konkle_acc']['ci95']:.1f}% | "
+            f"  {cond:18s} | Konkle(1i->4w)={c['konkle_acc']['mean']:.1f}±{c['konkle_acc']['ci95']:.1f}% "
+            f"(sd={c['konkle_acc']['sd']:.1f}) | "
+            f"Konkle(1w->4i)={c['konkle_w2i_acc']['mean']:.1f}±{c['konkle_w2i_acc']['ci95']:.1f}% "
+            f"(sd={c['konkle_w2i_acc']['sd']:.1f}) | "
             f"LWL={c['lwl_acc']['mean']:.1f}±{c['lwl_acc']['ci95']:.1f}% (ρ_hum={c['lwl_human_rho']['mean']:+.3f}) | "
             f"THINGS_lex={c['things_lex_rho']['mean']:+.3f} | THINGS_vis={c['things_vis_rho']['mean']:+.3f}"
         )

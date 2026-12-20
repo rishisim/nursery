@@ -18,7 +18,7 @@ CONDITIONS = ("V", "V+G", "V+G+B")
 class UnifiedEmbodiedLearner(nn.Module):
     def __init__(self, vocab_size, *, input_dim=768, grid=16, body_dims=None,
                  condition="V", lambda_gen=0.2, aux_weight=0.25, tau_m=0.1,
-                 max_words=32, bow_only=False):
+                 max_words=32, bow_only=False, gaze_ablation="full"):
         super().__init__()
         if condition not in CONDITIONS or not math.isfinite(lambda_gen) or lambda_gen < 0:
             raise ValueError("Unknown condition or invalid generative loss weight")
@@ -30,7 +30,8 @@ class UnifiedEmbodiedLearner(nn.Module):
             raise ValueError("Expected a positive modality pooling temperature")
         self.condition, self.lambda_gen = condition, lambda_gen
         self.aux_weight, self.tau_m = aux_weight, tau_m
-        self.static = StaticVisionGaze(input_dim, grid)
+        self.gaze_ablation = gaze_ablation
+        self.static = StaticVisionGaze(input_dim, grid, gaze_ablation=gaze_ablation)
         self.temporal = TemporalVideoStream(input_dim)
         self.language = CausalLanguage(vocab_size, max_words)
         self.bow_only = bow_only
@@ -52,10 +53,13 @@ class UnifiedEmbodiedLearner(nn.Module):
         # Match Phase 1 steering: CLS keeps its share, and the close-up
         # receives half the frame mass when gaze is valid.
         valid = ctx["gaze_valid"] & ctx["same"] & ctx["keep"][:, None]
-        point = ctx["gaze_point"].masked_fill(~valid[..., None], 0)
-        prior = self.static.frame_prior(point, valid)
-        pooled = torch.einsum("bfk,bfkd->bfd", prior.exp(), tokens)
-        if "closeup" in ctx:
+        if self.static.gaze_ablation != "closeup_only":
+            point = ctx["gaze_point"].masked_fill(~valid[..., None], 0)
+            prior = self.static.frame_prior(point, valid)
+            pooled = torch.einsum("bfk,bfkd->bfd", prior.exp(), tokens)
+        else:
+            pooled = mean
+        if self.static.gaze_ablation != "gaussian_only" and "closeup" in ctx:
             pooled = (pooled + ctx["closeup"].masked_fill(~valid[..., None], 0)) * 0.5
         return torch.where(valid[..., None], pooled, mean)
 

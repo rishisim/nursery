@@ -88,16 +88,28 @@ def train(args):
     if args.condition == TEXT_ONLY and (u2_path is None or bow_only):
         raise ValueError("Text-Only LM requires U2 and has no retrieval ablation")
     shuffle_gaze = getattr(args, "shuffle_gaze", False)
+    gaze_ablation = getattr(args, "gaze_ablation", "full")
+    gaze_distractor_prob = getattr(args, "gaze_distractor_prob", 0.0)
+    gaze_jitter_std = getattr(args, "gaze_jitter_std", 0.0)
     if args.shuffle_body and args.condition != "V+G+B":
         raise ValueError("Shuffled body requires V+G+B")
     if shuffle_gaze and args.condition not in ("V+G", "V+G+B"):
         raise ValueError("Shuffled gaze requires V+G or V+G+B")
+    if (gaze_ablation != "full" or gaze_distractor_prob > 0.0 or gaze_jitter_std > 0.0) and args.condition not in ("V+G", "V+G+B"):
+        raise ValueError("Gaze ablations require V+G or V+G+B")
     if args.device == "mps" and not torch.backends.mps.is_available():
         raise RuntimeError("The requested MPS device is unavailable")
     out_dir = _output_directory(args.out_dir, exist_ok=False)
     if args.condition == TEXT_ONLY:
         return train_text_only(args, out_dir, u2_path)
-    study_options = dict(shuffle_body=args.shuffle_body, shuffle_gaze=shuffle_gaze)
+    gaze_noise_seed = args.seed + 3000
+    study_options = dict(
+        shuffle_body=args.shuffle_body,
+        shuffle_gaze=shuffle_gaze,
+        gaze_distractor_prob=gaze_distractor_prob,
+        gaze_jitter_std=gaze_jitter_std,
+        gaze_noise_seed=gaze_noise_seed,
+    )
     if u2_path is not None:
         study_options["u2_path"] = u2_path
     inputs_dir = getattr(args, "inputs", None)
@@ -108,6 +120,8 @@ def train(args):
     suffix = "_".join(part for part, active in (("body", args.shuffle_body), ("gaze", shuffle_gaze)) if active)
     run = dict(name=f"{args.condition}_shuffled_{suffix}" if suffix else args.condition,
                condition=args.condition, shuffle_body=args.shuffle_body, shuffle_gaze=shuffle_gaze,
+               gaze_ablation=gaze_ablation, gaze_distractor_prob=gaze_distractor_prob,
+               gaze_jitter_std=gaze_jitter_std, gaze_noise_seed=gaze_noise_seed,
                training_body_shuffle=study.shuffle_info, seed=args.seed, n_clips=args.n_clips,
                epochs=args.epochs)
     if inputs_dir is not None:
@@ -135,7 +149,7 @@ def train(args):
         model_args = dict(vocab_size=len(study.vocab), body_dims=study.body_dims,
                           condition=args.condition, lambda_gen=args.lambda_gen,
                           aux_weight=args.aux_weight, tau_m=args.tau_m, bow_only=bow_only,
-                          grid=study.grid)
+                          grid=study.grid, gaze_ablation=gaze_ablation)
         model = UnifiedEmbodiedLearner(**model_args).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=study.protocol["lr"],
                                   weight_decay=study.protocol["weight_decay"])
@@ -231,6 +245,12 @@ def main():
     parser.add_argument("--inputs", type=Path, help="Optional feature cache directory overriding protocol inputs")
     parser.add_argument("--shuffle-body", action="store_true", help="Train and evaluate with shuffled body")
     parser.add_argument("--shuffle-gaze", action="store_true", help="Train and evaluate with shuffled gaze")
+    parser.add_argument("--gaze-ablation", choices=("full", "gaussian_only", "closeup_only"), default="full",
+                        help="Restrict gaze to 2D Gaussian steering only or foveal close-up only")
+    parser.add_argument("--gaze-distractor-prob", type=float, default=0.0,
+                        help="Probability of replacing an utterance's gaze window with a same-partition donor")
+    parser.add_argument("--gaze-jitter-std", type=float, default=0.0,
+                        help="Std of Gaussian jitter added to valid gaze_point coordinates (clamped to [0, 1])")
     parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
     parser.add_argument("--out-dir", type=Path, required=True)
     print(json.dumps(train(parser.parse_args()), indent=2))

@@ -35,21 +35,47 @@ def main() -> None:
     fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.6), dpi=180)
     x = np.arange(len(CONDITIONS))
 
-    # Panel A: Konkle 60-Object 4-Choice
+    # Panel A: Konkle 60-Object 4-Choice (both 1-word->4-image and legacy 1-image->4-word)
     ax = axes[0]
-    means = [conds[c]["konkle_acc"]["mean"] for c in CONDITIONS]
-    cis = [conds[c]["konkle_acc"]["ci95"] for c in CONDITIONS]
-    bars = ax.bar(x, means, yerr=cis, capsize=4, color=[COLORS[c] for c in CONDITIONS], edgecolor="#222222", linewidth=0.8)
+    has_w2i = all("konkle_w2i_acc" in conds[c] for c in CONDITIONS)
+    if has_w2i:
+        w = 0.36
+        for idx, (key, label, hatch, alpha) in enumerate([
+            ("konkle_w2i_acc", "1 word → 4 images (Frank '26)", "", 0.92),
+            ("konkle_acc", "1 image → 4 words (legacy)", "//", 0.55),
+        ]):
+            means = [conds[c][key]["mean"] for c in CONDITIONS]
+            cis = [conds[c][key]["ci95"] for c in CONDITIONS]
+            off = -w / 2 if idx == 0 else w / 2
+            bars = ax.bar(
+                x + off,
+                means,
+                width=w,
+                yerr=cis,
+                capsize=3,
+                color=[COLORS[c] for c in CONDITIONS],
+                alpha=alpha,
+                hatch=hatch,
+                edgecolor="#222222",
+                linewidth=0.7,
+                label=label,
+            )
+            for b, m, ci in zip(bars, means, cis):
+                ax.text(b.get_x() + b.get_width() / 2, m + ci + 1.2, f"{m:.1f}", ha="center", va="bottom", fontsize=7.0)
+    else:
+        means = [conds[c]["konkle_acc"]["mean"] for c in CONDITIONS]
+        cis = [conds[c]["konkle_acc"]["ci95"] for c in CONDITIONS]
+        bars = ax.bar(x, means, yerr=cis, capsize=4, color=[COLORS[c] for c in CONDITIONS], edgecolor="#222222", linewidth=0.8)
+        for b, m, ci in zip(bars, means, cis):
+            ax.text(b.get_x() + b.get_width() / 2, m + ci + 1.5, f"{m:.1f}%", ha="center", va="bottom", fontsize=8.5)
     ax.axhline(25.0, color="#666666", linestyle="--", linewidth=1.0, label="Chance (25%)")
-    for b, m, ci in zip(bars, means, cis):
-        ax.text(b.get_x() + b.get_width() / 2, m + ci + 1.5, f"{m:.1f}%", ha="center", va="bottom", fontsize=8.5)
     ax.set_xticks(x)
     ax.set_xticklabels(CONDITIONS, rotation=20, ha="right", fontsize=8.5)
     ax.set_ylim(0, 98)
     ax.set_ylabel("4-Choice Accuracy (%)")
-    ax.set_title(f"A. Konkle 60-Object Photos\n({counts['konkle_trials']} trials, extras removed)")
+    ax.set_title(f"A. Konkle 60-Object Photos\n({counts['konkle_trials']} trials/direction, extras removed)")
     ax.grid(axis="y", alpha=0.25, linestyle="--")
-    ax.legend(frameon=True, fontsize=8.5, loc="upper right")
+    ax.legend(frameon=True, fontsize=7.6, loc="upper right")
 
     # Panel B: DevBench LWL 2-Choice
     ax = axes[1]
