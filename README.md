@@ -1,76 +1,117 @@
-# Nursery
+# Nursery · Embodied language learning
 
-Nursery asks whether video plus bodily experience supports better language
-learning than video alone, as independent training experience increases.
-The simulator supplies egocentric video and body signals; caregiver speech
-provides intentionally uncertain language supervision.
+**Can seeing where a child looks during training help a model recognize objects later from a photograph alone?**
 
-## Phase 1 milestone: noun and action acquisition curves
+Nursery pairs a first-person simulator with a multimodal language learner.
+Every model receives the same noisy caregiver utterances as text. Some also see where the
+simulated child looks or sense what their hands are doing.
+
+**Training with simulated gaze raised four-choice object naming accuracy on real
+photographs from 56.5% to 78.0% with DINOv2.** At test time, every model saw
+only the photograph and four candidate words. The gain also appeared with a
+BabyView-pretrained visual encoder, from **24.8% to 34.1%**.
+
+[Model code](nursery/unified/model.py) · [Simulator](nursery/simulator/) ·
+[Experiment index](#experiments) · [Research plan](PLAN.md)
+
+## From simulated play to real photographs
+
+![Konkle object naming accuracy across five training conditions. Video plus gaze scores highest with both visual encoders.](docs/results/transfer.svg)
+
+Each learner trained on 630 simulated clips. We evaluated five seeds on 300
+four-choice trials covering 60 Konkle object categories. Within each panel,
+the models share a visual encoder. The video-only Nursery model isolates the
+gain from adding gaze or body signals. CLIP-Global and BabyLLaVA-Nursery are
+[matched baselines trained for this study](docs/unified/step_u3_fair_baselines.md).
+
+Video plus gaze gave the highest mean photo accuracy. Adding body
+signals to gaze helped more on tasks involving actions. On held-out simulated
+clips with the BabyView encoder, **action–object matching rose from 42.0% with
+video to 51.6% with gaze and 63.6% with gaze and body signals**.
+[Simulation results](docs/unified/step_u5_babyview_backbone.md) ·
+[Photo results and uncertainty](docs/unified/step_u6_developmental_comparison.md)
+
+## How Nursery works
+
+A caregiver might name a block several seconds after the child picks it up.
+The learner has to work out which object and action the words refer to, even
+when speech and contact happen at different times.
+
+![A simulated hand approaches a red block, holds it and lifts it. A ring illustrates a possible fixation.](docs/results/simulator.svg)
+
+*Frames from an [early simulator replay](archive/legacy_research/runs/embodied_simulation/bimanual_childlens_gate/stage_d/baseline_head_view.mp4).
+The ring illustrates a possible gaze target. The simulator recorded
+[contact at 18 seconds](archive/legacy_research/runs/embodied_simulation/bimanual_childlens_gate/stage_d/render/contact_projections.json).*
+
+![The learner scores each word against scene regions, video motion and body signals, then averages the pooled word scores for the clip.](docs/results/architecture.svg)
+
+The [unified learner](nursery/unified/model.py) can rely on different evidence
+for different words in the same sentence. A close-up might help identify
+“block” while hand motion helps identify “lift.” A second training objective
+uses the [same language transformer](nursery/unified/language.py) to predict
+the next word from sensory inputs and preceding words.
+
+## Which part of gaze helps?
+
+Gaze changes two things. It directs attention toward a region of the scene and
+supplies a sharp crop around the fixation. We separated those effects in a
+three-seed follow-up using the same photo naming task.
+
+| Training condition | DINOv2 | BabyView DINO |
+|---|---:|---:|
+| Video only | 58.8% | 26.2% |
+| Spatial attention only | 66.9% | 27.8% |
+| Noisy gaze | 69.8% | 30.7% |
+| Full gaze | 78.7% | 35.6% |
+| Close-up only | **79.0%** | **36.2%** |
+
+The close-up alone matched the full gaze result closely on both encoders.
+The small differences between those two conditions do not establish an
+advantage for removing spatial attention.
+[All 18 additional runs and controls](docs/unified/step_u6_developmental_comparison.md)
+
+## Learning from less experience
+
+In the earlier Phase 1 experiments, the learner with gaze and body signals
+reached **68.6% action accuracy with 315 clips**, close to the video-only
+learner’s **69.9% with 630 clips**. These curves come from a separate model
+and evaluation protocol.
 
 ![Noun and action acquisition curves](docs/results/noun_action_acquisition_curves/acquisition_curves.png)
 
-**Setup.** Three learners see the same simulated child experience and hear the
-same weak, noisy caregiver speech (naming is often delayed or about an object
-not in hand). They differ only in their inputs:
+Across 85 training runs, gaze improved noun matching by 9.5–20.0 percentage
+points. Adding body signals on top of gaze improved action matching by
+6.4–9.5 points. Shuffling the body signals removed nearly all of that gain.
+[Phase 1 protocol](archive/phase1_embodied/docs/step_9_acquisition_curves.md) ·
+[Curve data and plotting code](docs/results/noun_action_acquisition_curves/)
 
-- **V**: egocentric video, including temporal motion.
-- **V+G**: V plus child gaze, which steers attention and adds a sharp close-up
-  of where the child looks.
-- **V+G+B**: V+G plus body signals: touch, hand pose, arm motion and wrist load.
+## Do the models learn words in the same order as children?
 
-Each is tested on four-choice word matching (chance 25%), trained on 63–630
-clips with 5 seeds each (85 models). Accuracy is the 5-seed mean (%). Body gain
-is V+G+B − V+G and gaze gain is V+G − V, in percentage points.
+We compared model performance by word with children's acquisition ages in
+Wordbank. Neither visual encoder showed a reliable relationship after
+controlling for word frequency. The shared vocabulary was small, limiting our
+ability to detect modest correlations. Whether the gains persist with more
+independent experience also remains open.
+[Wordbank analysis](docs/unified/step_u6_developmental_comparison.md)
 
-| Clips | Actions V | Actions V+G+B | Body gain | Nouns V | Nouns V+G | Gaze gain |
-|---|---|---|---|---|---|---|
-| 63 | 37.0 | 45.6 | **+9.5** | 28.6 | 38.1 | **+9.5** |
-| 158 | 51.3 | 55.9 | **+7.1** | 37.8 | 53.3 | **+15.5** |
-| 315 | 59.1 | 68.6 | **+9.3** | 45.2 | 65.3 | **+20.0** |
-| 473 | 64.3 | 74.4 | **+9.1** | 54.0 | 69.8 | **+15.9** |
-| 630 | 69.9 | 76.5 | **+6.4** | 56.9 | 72.9 | **+16.0** |
+## Experiments
 
-**What it shows: a double dissociation.**
+| Study | Question |
+|---|---|
+| [U1 · Unified learner](docs/unified/step_u1_unified_learner.md) | Can one model learn from all three sensory streams? |
+| [U2 · Composition](docs/unified/step_u2_compositional_sentences.md) | Can it distinguish sentences that swap which action goes with which object? |
+| [U3 · Baselines](docs/unified/step_u3_fair_baselines.md) | How do matched video-language architectures compare? |
+| [U4 · Generation](docs/unified/step_u4_generative_and_grammar.md) | How does sensory input affect grammar and fluency? |
+| [U5 · BabyView](docs/unified/step_u5_babyview_backbone.md) | Do the gains hold with an encoder pretrained on infant video? |
+| [U6 · Transfer](docs/unified/step_u6_developmental_comparison.md) | What transfers to photographs and developmental benchmarks? |
 
-- Gaze lifts nouns at every amount and adds ≈ 0 on actions: it settles
-  *which object* a word refers to.
-- Body lifts actions at every amount and adds ≈ 0 on nouns: it grounds
-  *physical actions*. V+G+B at 315 clips (68.6%) about matches V at 630 (69.9%),
-  roughly 2× sample efficiency.
-- Shuffled body adds ≈ 0 pp, so the gain comes from body signals aligned with
-  the speech, not from extra parameters.
-- On object-matched actions, where the object can't give the answer away, body
-  still adds +7.8 to +12.4 pp.
-- The earlier heavy/light proof of concept gained +46 pp from body
-  ([archived Step 7](archive/phase1_embodied/docs/step_7_word_types.md)).
-- Video is still climbing at 630 clips, so whether it plateaus is still open.
+Development continues on [research/unified-architecture](https://github.com/rishisim/nursery/tree/research/unified-architecture).
+The public repository contains code and aggregate findings. Reproducing the
+BabyView experiments requires separate access to gated weights. The commands
+below run tests in the project's local environments.
 
-Full Step 9 protocol:
-[archive/phase1_embodied/docs/step_9_acquisition_curves.md](archive/phase1_embodied/docs/step_9_acquisition_curves.md).
-Archived data, analysis and plotting script:
-[docs/results/noun_action_acquisition_curves/](docs/results/noun_action_acquisition_curves/).
-
-## Phase 2 (active on `research/unified-architecture`): Unified Embodied Learner
-
-Start with [docs/unified/CONTEXT.md](docs/unified/CONTEXT.md) and
-[PLAN.md](PLAN.md). Phase 2 replaces Phase 1's per-word temporal weight and
-post-hoc body-weight sweep with one clean **Embodied Baby-CoCa** architecture
-(`nursery/unified/`):
-
-- **Three aligned 512-d sensory streams** (Static Vision+Gaze, Temporal Video,
-  Body) + **zero-init cross-modal MHSA**.
-- **Compact 2-layer Causal Text Transformer** trained from scratch +
-  utterance-conditioned **Modality Gate `g(T)`** on the 2-simplex + dual
-  contrastive & generative heads.
-- **Step-by-step blueprints:**
-  [U1 Unified learner](docs/unified/step_u1_unified_learner.md) ·
-  [U2 Compositional sentences & VP-Swap](docs/unified/step_u2_compositional_sentences.md) ·
-  [U3 Fair VLM baselines](docs/unified/step_u3_fair_baselines.md) ·
-  [U4 Grammar, fluency & shaping](docs/unified/step_u4_generative_and_grammar.md) ·
-  [U5 BabyView DINO backbone](docs/unified/step_u5_babyview_backbone.md) ·
-  [U6 Wordbank AoA & DevBench](docs/unified/step_u6_developmental_comparison.md).
-
-## File map
+<details>
+<summary>Repository map</summary>
 
 ```text
 PLAN.md                         Phase 2 roadmap (U1–U6) and locked rules
@@ -78,7 +119,7 @@ AGENTS.md                       Repository hygiene and BabyView/Databrary rules
 docs/
   unified/
     CONTEXT.md                  Phase 2 master context and architecture brief
-    step_u1_unified_learner.md  U1: Embodied Baby-CoCa + Modality Gate g(T)
+    step_u1_unified_learner.md  U1: Embodied Baby-CoCa + per-word pooling
     step_u2_compositional_sentences.md  U2: Tier A sentences + Embodied VP-Swap
     step_u3_fair_baselines.md   U3: CLIP-Global & BabyLLaVA-Nursery baselines
     step_u4_generative_and_grammar.md   U4: Grammar, fluency & visual shaping
@@ -106,6 +147,8 @@ archive/
   legacy_research/              Earlier simulation source/config/test archive
   README.md                     Historical evidence and artifact locations
 ```
+
+</details>
 
 ## Verification
 
