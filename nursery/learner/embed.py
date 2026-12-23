@@ -1,6 +1,7 @@
 """Adapt episode and probe paths to upstream's unchanged region encoder."""
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -101,7 +102,7 @@ def konkle_frames(config):
     return pd.DataFrame(rows)
 
 
-def embed_episodes(episodes, output, device=None, batch=64, grid=16):
+def embed_episodes(episodes, output, device=None, batch=64, grid=16, encoder="facebook/dinov2-base"):
     from unittest.mock import patch
 
     import pandas as pd
@@ -111,8 +112,8 @@ def embed_episodes(episodes, output, device=None, batch=64, grid=16):
     device = str(torch.device(device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")))
     if batch < 1:
         raise ValueError("Embedding batch must be positive")
-    if grid not in (4, 16):
-        raise ValueError("Embedding grid must be 4 (historical) or 16 (full patch grid)")
+    if grid not in (4, 14, 16):
+        raise ValueError("Embedding grid must be 4 (historical), 14, or 16")
     episodes = Path(episodes).resolve()
     output = _output_directory(output)
     record_path = output / "generator.json"
@@ -124,7 +125,7 @@ def embed_episodes(episodes, output, device=None, batch=64, grid=16):
         config = record["config"]
     embedding_path = output / "embedding.json"
     provenance = {"episodes": str(episodes), "upstream": config["upstream"],
-                  "encoder": "facebook/dinov2-base", "grid": grid, "cls": True}
+                  "encoder": encoder, "grid": grid, "cls": True}
     if embedding_path.exists():
         saved = json.loads(embedding_path.read_text())
         if {k: v for k, v in saved.items() if k not in ("device", "batch")} != provenance:
@@ -145,8 +146,8 @@ def embed_episodes(episodes, output, device=None, batch=64, grid=16):
     if "konkle" in config:
         tables["konkle"] = konkle_frames(config)
     embedding_path.write_text(json.dumps({**provenance, "device": device, "batch": batch}, indent=2) + "\n")
-    # HF downloads also belong to the ignored run; tests replace the encoder loaders.
-    with patch.dict("os.environ", {"HF_HOME": str(output / "encoder_cache")}):
+    # HF downloads also belong to the ignored run unless HF_HOME is pre-set; tests replace the encoder loaders.
+    with patch.dict("os.environ", {"HF_HOME": os.environ.get("HF_HOME") or str(output / "encoder_cache")}):
         upstream = _upstream_module("embed_regions")
         model_loader = upstream.AutoModel.from_pretrained
         processor_loader = upstream.AutoImageProcessor.from_pretrained
@@ -182,7 +183,7 @@ def embed_episodes(episodes, output, device=None, batch=64, grid=16):
             table_path = output / f"{name}_frames.parquet"
             table.to_parquet(table_path, index=False)
             argv = ["embed_regions", "--frames", str(table_path), "--out", str(output / f"{name}_cache"),
-                    "--grid", str(grid), "--batch", str(batch)]
+                    "--grid", str(grid), "--batch", str(batch), "--model", encoder]
             with patch.object(sys, "argv", argv), \
                     patch.object(upstream.AutoModel, "from_pretrained", side_effect=_load_model), \
                     patch.object(upstream.AutoImageProcessor, "from_pretrained", side_effect=_load_processor), \
@@ -191,8 +192,9 @@ def embed_episodes(episodes, output, device=None, batch=64, grid=16):
     return output
 
 
-def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
-    """Encode gaze-valid close-up frames with Step 1's exact offline DINO snapshot.
+def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64,
+                   encoder="facebook/dinov2-base", grid=16):
+    """Encode gaze-valid close-up frames with a frozen visual encoder.
 
     ``frames.parquet`` contains only requested, rendered close-ups, with relative
     image paths. Missing gaze has no image/cache row; the learner must mask it.
@@ -207,11 +209,15 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
     import pandas as pd
     import torch
 
-    revision = "f9e44c814b77203eaa57a6bdbbd535f21ede1415"
-    snapshot = Path(snapshot or REPO / "outputs/features/visual_grid16/encoder_cache/hub"
-                    / "models--facebook--dinov2-base/snapshots" / revision).absolute()
-    if snapshot.name != revision:
-        raise ValueError("Close-up encoder requires the frozen Step 1 DINO snapshot")
+    if grid not in (4, 14, 16):
+        raise ValueError("Close-up grid must be 4, 14, or 16")
+    pinned_dinov2 = encoder == "facebook/dinov2-base" and grid == 16
+    revision = "f9e44c814b77203eaa57a6bdbbd535f21ede1415" if pinned_dinov2 else None
+    if pinned_dinov2:
+        snapshot = Path(snapshot or REPO / "outputs/features/visual_grid16/encoder_cache/hub"
+                        / "models--facebook--dinov2-base/snapshots" / revision).absolute()
+        if snapshot.name != revision:
+            raise ValueError("Close-up encoder requires the frozen Step 1 DINO snapshot")
     if batch < 1:
         raise ValueError("Embedding batch must be positive")
     device = str(torch.device(device))
@@ -235,20 +241,24 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
                 digest.update(chunk)
         return digest.hexdigest()
 
-    model_hashes = {name: sha(snapshot / name) for name in
-                    ("config.json", "preprocessor_config.json", "model.safetensors")}
     image_digest = hashlib.sha256()
     for key, path in paths.items():
         image_digest.update(json.dumps([*key, sha(path)], separators=(",", ":")).encode() + b"\n")
     upstream = _upstream_module("embed_regions")
-    provenance = {"episodes": str(episodes), "encoder": "facebook/dinov2-base",
-                  "snapshot": str(snapshot), "snapshot_revision": revision,
-                  "snapshot_sha256": model_hashes, "frames_sha256": sha(table_path),
-                  "ordered_images_sha256": image_digest.hexdigest(), "grid": 16, "cls": True,
+    rev = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                         capture_output=True, text=True)
+    execution_revision = rev.stdout.strip() if rev.returncode == 0 else "unknown"
+    provenance = {"episodes": str(episodes), "encoder": encoder,
+                  "frames_sha256": sha(table_path),
+                  "ordered_images_sha256": image_digest.hexdigest(), "grid": grid, "cls": True,
                   "source_sha256": {str(p): sha(p) for p in
                                     (Path(__file__).resolve(), Path(upstream.__file__).resolve())},
-                  "execution_revision": subprocess.check_output(
-                      ["git", "-C", str(REPO), "rev-parse", "HEAD"], text=True).strip()}
+                  "execution_revision": execution_revision}
+    if pinned_dinov2:
+        model_hashes = {name: sha(snapshot / name) for name in
+                        ("config.json", "preprocessor_config.json", "model.safetensors")}
+        provenance.update(snapshot=str(snapshot), snapshot_revision=revision,
+                          snapshot_sha256=model_hashes)
     output = _output_directory(output)
     record_path = output / "embedding_closeup.json"
     cache = output / "closeup_cache"
@@ -268,14 +278,14 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
     model_loader = upstream.AutoModel.from_pretrained
     processor_loader = upstream.AutoImageProcessor.from_pretrained
 
-    def load_model(_model_id):
-        model = model_loader(str(snapshot), local_files_only=True)
+    def load_model(model_id):
+        model = model_loader(str(snapshot), local_files_only=True) if pinned_dinov2 else model_loader(model_id)
         move = model.to
         model.to = lambda _device: move(device)
         return model
 
-    def load_processor(_model_id):
-        processor = processor_loader(str(snapshot), local_files_only=True)
+    def load_processor(model_id):
+        processor = processor_loader(str(snapshot), local_files_only=True) if pinned_dinov2 else processor_loader(model_id)
 
         def process(**kwargs):
             inputs = processor(**kwargs)
@@ -285,9 +295,11 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
         return process
 
     argv = ["embed_regions", "--frames", str(output / "closeup_frames.parquet"),
-            "--out", str(cache), "--grid", "16", "--batch", str(batch)]
+            "--out", str(cache), "--grid", str(grid), "--batch", str(batch), "--model", encoder]
+    env = ({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if pinned_dinov2
+           else {"HF_HOME": os.environ.get("HF_HOME") or str(output / "encoder_cache")})
     started = time.monotonic()
-    with patch.dict("os.environ", {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}), \
+    with patch.dict("os.environ", env), \
             patch.object(upstream.AutoModel, "from_pretrained", side_effect=load_model), \
             patch.object(upstream.AutoImageProcessor, "from_pretrained", side_effect=load_processor), \
             patch.object(upstream, "frame_path", side_effect=lambda v, f: paths[(v, int(f))]):
@@ -295,8 +307,9 @@ def embed_closeups(episodes, output, snapshot=None, device="mps", batch=64):
     index = pd.read_parquet(cache / "index.parquet")
     pd.testing.assert_frame_equal(index[["video_id", "frame_idx"]], table[["video_id", "frame_idx"]])
     values = np.load(cache / "emb.f16.npy", mmap_mode="r")
-    if values.shape != (len(table), 257, 768) or values.dtype != np.float16:
-        raise ValueError("Close-up cache must contain 257 frozen DINO tokens of width 768")
+    tokens = 1 + grid * grid
+    if values.shape != (len(table), tokens, 768) or values.dtype != np.float16:
+        raise ValueError(f"Close-up cache must contain {tokens} frozen visual tokens of width 768")
     if not np.array_equal(index.row, np.arange(len(table))):
         raise ValueError("Close-up cache row mapping is not contiguous")
     for start in range(0, len(values), 1024):

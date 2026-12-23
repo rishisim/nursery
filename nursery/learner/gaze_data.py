@@ -129,8 +129,10 @@ def _closeups(cache, needed):
     if len(keys) != len(set(keys)):
         raise ValueError("Duplicate close-up frame keys")
     values = np.load(cache / "emb.f16.npy", mmap_mode="r", allow_pickle=False)
-    if values.ndim not in (2, 3) or (values.ndim == 3 and values.shape[1] != 257):
-        raise ValueError("Close-up cache must have compact vectors or 257 DINO tokens")
+    if values.ndim not in (2, 3) or (
+        values.ndim == 3 and (values.shape[1] < 2 or int(round((values.shape[1] - 1) ** 0.5)) ** 2 != values.shape[1] - 1)
+    ):
+        raise ValueError("Close-up cache must have compact vectors or CLS + square patch grid")
     rows = index.row.to_numpy()
     if (not np.equal(rows, rows.astype(int)).all() or len(set(rows)) != len(rows)
             or (rows < 0).any() or (rows >= len(values)).any()):

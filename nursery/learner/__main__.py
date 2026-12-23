@@ -16,7 +16,8 @@ def main():
     embed.add_argument("--output", required=True)
     embed.add_argument("--device", help="Torch device (default: cuda > mps > cpu)")
     embed.add_argument("--batch", type=int, default=64)
-    embed.add_argument("--grid", type=int, choices=(4, 16), default=16, help="DINO patch grid (default: full 16x16; 4 reproduces historical caches)")
+    embed.add_argument("--grid", type=int, choices=(4, 14, 16), default=16, help="DINO patch grid (default: full 16x16; 14 for ViT-B/16; 4 reproduces historical caches)")
+    embed.add_argument("--encoder", default="facebook/dinov2-base", help="Hugging Face vision backbone model id")
     train = commands.add_parser("train")
     train.add_argument("--run", required=True)
     train.add_argument("--condition", required=True)
@@ -51,7 +52,7 @@ def main():
     acquisition.add_argument("--plot-python", help="Python with matplotlib for PNG/PDF output (report only)")
     args = parser.parse_args()
     if args.command == "embed":
-        embed_episodes(args.episodes, args.output, args.device, args.batch, args.grid)
+        embed_episodes(args.episodes, args.output, args.device, args.batch, args.grid, encoder=args.encoder)
     elif args.command == "acquisition":
         if args.action != "prepare" and (args.fractions is not None or args.conditions is not None):
             parser.error("--fractions and --conditions apply only to acquisition prepare")
