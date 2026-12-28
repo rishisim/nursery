@@ -12,7 +12,7 @@ only the photograph and four candidate words. The gain also appeared with a
 BabyView-pretrained visual encoder, from **24.8% to 34.1%**.
 
 [Model code](nursery/unified/model.py) · [Simulator](nursery/simulator/) ·
-[Experiment index](#experiments) · [Research plan](PLAN.md)
+[Experiment index](#experiments) · [Research plan](docs/unified/CONTEXT.md)
 
 ## From simulated play to real photographs
 
@@ -114,8 +114,6 @@ below run tests in the project's local environments.
 <summary>Repository map</summary>
 
 ```text
-PLAN.md                         Phase 2 roadmap (U1–U6) and locked rules
-AGENTS.md                       Repository hygiene and BabyView/Databrary rules
 docs/
   unified/
     CONTEXT.md                  Phase 2 master context and architecture brief

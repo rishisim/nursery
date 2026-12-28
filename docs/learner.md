@@ -1,6 +1,6 @@
 # Learner implementation reference
 
-The scientific question and next studies live in [PLAN.md](../PLAN.md).
+The scientific question and next studies live in [docs/unified/CONTEXT.md](unified/CONTEXT.md).
 This document describes existing code, not a new experiment protocol.
 Completed comparisons and historical settings are in
 [Past experiments](../archive/language_learning/past_experiments.md) and the

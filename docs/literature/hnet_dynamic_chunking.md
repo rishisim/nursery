@@ -2,7 +2,7 @@
 
 **Status:** Deferred / bookmarked for Phase 3+ (do not integrate during Phase 2 Steps U1–U6).
 **Date reviewed:** 2026-11-23
-**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md) · [PLAN.md](../../PLAN.md)
+**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md)
 
 ## Sources
 
@@ -30,7 +30,7 @@ H-Net is a recursive autoregressive U-Net that replaces static tokenization with
 1. **Data scale mismatch on text**: Byte-level H-Net starts worse than BPE and crosses over only after **30B–100B bytes** ([arXiv:2507.07955v2](https://arxiv.org/html/2507.07955v2)); DNA chunking emerges late across 274B nucleotides ([Part I](https://www.cartesia.ai/blog/from-tokens-to-bytes-part-1)). Nursery trains from scratch on **63–630 clips** with short utterances (`max_words=16` in [language.py](../../nursery/unified/language.py)) and a small closed vocabulary.
 2. **No BPE bottleneck**: Nursery uses whole-word IDs (`nn.Embedding(vocab_size + 2, 256)`), so BPE regex pretokenization and prompt-boundary errors do not apply.
 3. **Conflicts with Per-Word Unified Soft-MIL**: [model.py](../../nursery/unified/model.py) binds each content word independently to `(Static Vision+Gaze, Temporal Video, Body)` to log the **3D Sensory Routing Simplex**. Merging multi-word spans into variable latent chunks breaks that 1-to-1 word-to-modality interpretability.
-4. **Fairness contract & overhead**: [PLAN.md](../../PLAN.md) locks an identical 2-layer, 4-head, 256-d Causal Transformer across `V`, `V+G`, `V+G+B`, `CLIP-Global`, and `BabyLLaVA-Nursery` to isolate embodiment. H-Net also requires Mamba-2 outer layers and variable-length sequence kernels (~2× training slowdown in [arXiv:2507.07955v2](https://arxiv.org/html/2507.07955v2)).
+4. **Fairness contract & overhead**: [CONTEXT.md](../unified/CONTEXT.md) locks an identical 2-layer, 4-head, 256-d Causal Transformer across `V`, `V+G`, `V+G+B`, `CLIP-Global`, and `BabyLLaVA-Nursery` to isolate embodiment. H-Net also requires Mamba-2 outer layers and variable-length sequence kernels (~2× training slowdown in [arXiv:2507.07955v2](https://arxiv.org/html/2507.07955v2)).
 5. **Static vision is already frozen + gaze-steered**: Phase 2 locks one shared frozen eye (`dinov2-base`, then `mcxfrank/babyview-dino-vitb16` in Step U5) and already uses `StaticVisionGaze` Soft-MIL + 2D Gaussian gaze prior + foveal close-up ([sensory.py](../../nursery/unified/sensory.py)). Cartesia's 2D vision H-Net is also not yet published or released.
 
 ## Potential Phase 3+ Applications

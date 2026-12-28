@@ -45,3 +45,7 @@ runs/**/qualification/frames/
 !.env.example
 .idea/
 .vscode/
+
+# Local agent instructions and scratch plans (kept off GitHub).
+/AGENTS.md
+/PLAN.md
