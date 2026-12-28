@@ -309,21 +309,21 @@ def plot_juno_storage_quotas() -> None:
     tiers = [
         {
             "label": "/scratch/juno/dal503972\n(Weka scratch)",
-            "pct_soft": 0.0002,   # 0.055 GB / 30,720 GB
+            "pct_soft": 0.0002,   # 0.055 GB / 30,000 GB (30 TB decimal SI)
             "color": "#0ea5e9",
-            "callout": "0.055 GB / 30,720 GB (<0.01%)\n30-day purge (Aug 2026 policy), unbacked",
+            "callout": "0.055 GB / 30 TB (30,000 GB, <0.01%)\n30-day purge (Aug 2026 policy), unbacked",
         },
         {
             "label": "/groups/yding\n(Io 2× shared lab)",
-            "pct_soft": 86.70,    # 867 GB / 1024 GB
+            "pct_soft": 86.70,    # 867 GB / 1,000 GB (1.0 TB decimal SI)
             "color": "#f59e0b",
-            "callout": "867 / 1,024 GB (86.7% soft, 78.8% hard)\nShared drwxrws--- — DMSP restricted",
+            "callout": "867 / 1,000 GB (1.0 TB: 86.7% soft, 78.8% hard)\nShared drwxrws--- — DMSP restricted",
         },
         {
             "label": "/work/dal503972\n(Io 2× daily backup)",
-            "pct_soft": 90.78,    # 908 GB / 1024 GB
+            "pct_soft": 90.78,    # 908 GB / 1,000 GB (1.0 TB decimal SI)
             "color": "#ea580c",
-            "callout": "908 / 1,024 GB (90.8% soft, 82.5% hard)\n1.7M / 3.0M inodes; 11 legacy dirs",
+            "callout": "908 / 1,000 GB (1.0 TB: 90.8% soft, 82.5% hard)\n1.7M / 3.0M inodes; 11 legacy dirs",
         },
         {
             "label": "/home/dal503972\n(Io 3× daily backup)",
@@ -430,18 +430,18 @@ def plot_juno_storage_quotas() -> None:
                      fontsize=7.8, color="white", fontweight="bold", linespacing=1.15)
         left += val
 
-    # Clean callouts above the narrow blue & teal segments, staying completely left of x=1024
+    # Clean callouts above the narrow blue & teal segments, staying completely left of x=1000
     ax_work.annotate("Retained\n(~130 GB)", xy=(centers_work[1], 0.28),
-                     xytext=(centers_work[1] - 85, 0.45), ha="center", va="bottom",
+                     xytext=(centers_work[1] - 105, 0.45), ha="center", va="bottom",
                      fontsize=7.7, color="#1d4ed8", fontweight="bold", linespacing=1.05,
                      arrowprops=dict(arrowstyle="->", color="#2563eb", lw=0.9))
     ax_work.annotate("phase4_restricted\n(140 GB ≠ BV-main)", xy=(centers_work[2], 0.28),
-                     xytext=(centers_work[2] + 5, 0.45), ha="center", va="bottom",
+                     xytext=(centers_work[2] - 12, 0.45), ha="center", va="bottom",
                      fontsize=7.7, color="#0f766e", fontweight="bold", linespacing=1.05,
                      arrowprops=dict(arrowstyle="->", color="#0d9488", lw=0.9))
 
-    ax_work.axvline(1024.0, color="#b91c1c", linestyle="--", linewidth=1.2)
-    ax_work.text(1032.0, 0.0, "Soft\n1,024 GB", color="#b91c1c", fontsize=7.7,
+    ax_work.axvline(1000.0, color="#b91c1c", linestyle="--", linewidth=1.2)
+    ax_work.text(1010.0, 0.0, "Soft 1.0 TB\n(1,000 GB)", color="#b91c1c", fontsize=7.7,
                  ha="left", va="center", fontweight="bold", linespacing=1.1)
     ax_work.text(908.0, -0.35, "908 GB used", color="#334155", fontsize=7.8, ha="right", va="top")
     ax_work.set_xlim(0, 1180)
@@ -455,7 +455,7 @@ def plot_juno_storage_quotas() -> None:
     # Panel B2 (Bottom): BabyView 2025.1 Scale Gap vs. Work (1 TB) & Saturn Tiers (10/20/30 TB)
     # ------------------------------------------------------------------
     scale_items = [
-        ("Current /work Soft Quota", 1.0, "#ea580c", "1.0 TB (1,024 GB) — cannot hold BV-main"),
+        ("Current /work Soft Quota", 1.0, "#ea580c", "1.0 TB (1,000 GB) — cannot hold BV-main"),
         ("UTD Saturn: Starter", 10.0, "#60a5fa", "10 TB (PI-sponsored NAS)"),
         ("BabyView 2025.1 DMSP Ceiling", 15.0, "#7c3aed", "Up to 15 TB (4,610 recordings, ~868 h)"),
         ("UTD Saturn: Extended", 20.0, "#3b82f6", "20 TB"),

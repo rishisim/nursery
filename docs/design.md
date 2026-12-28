@@ -120,7 +120,7 @@ Used through **self-supervised prediction** rather than naive captioning, extra 
 
 - **Regime A (Executed First — `BabyView 2025.1` + `200 Hz IMU` + Raw Audio):** `965 h` total / `863 h` English (`32` children, `~12%` alignment `A = 0.012`, `4,685` Redivis `v1.0` `200 Hz` IMU files) directly tests `BabyZWM`-style continuous dynamics and `EgoBabyVLM`'s `~50%` wall with `IMU` and raw audio unplugged at test time.
 - **Regime B (Explicitly OPEN — Not Locked):** Three candidates remain open until Regime A Rungs 0–2 complete: **(B1)** third-party tactile video (`Octopi` / `VTV`), **(B2)** third-party 3D physics (`MIMo v2` / `ThreeDWorld` / `BEHAVIOR`), or **(B3)** a rebuilt confound-free physical sim eliminating Phase 2's `24°` zoom, `7/7` room overlap, and `±5s` BiGRU.
-- **Infrastructure & DMSP Status:** Full `BV-main` (`4,610` recordings, up to `15 TB` DMSP ceiling) is not yet staged on Juno; `/home/dal503972` is at `99.89%` hard quota (`55/55 GB`) and `/work` is at `90.78%` (`908/1,024 GB`), requiring the read-only cleanup + Saturn (`10–30 TB`) + HPC@UTD encryption/logging/backup verification in [planning.md § 5](planning.md) prior to multi-TB staging.
+- **Infrastructure & DMSP Status:** Full `BV-main` (`4,610` recordings, up to `15 TB` DMSP ceiling) is not yet staged on Juno; `/home/dal503972` is at `99.89%` hard quota (`55/55 GB`) and `/work` is at `90.78%` (`908/1,000 GB`, `1.0 TB` SI), requiring the read-only cleanup + Saturn (`10–30 TB`) + HPC@UTD encryption/logging/backup verification in [planning.md § 5](planning.md) prior to multi-TB staging.
 
 ---
 
