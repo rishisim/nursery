@@ -9,16 +9,21 @@ video-only learners and standard VLM architectures reach across amounts of
 training experience. This extends the [EgoBabyVLM](https://arxiv.org/html/2605.19130v1)
 line of work.
 
-- **Active branch & context:** Read [docs/unified/CONTEXT.md](docs/unified/CONTEXT.md)
-  and [PLAN.md](PLAN.md) before modifying code or launching runs on
-  `research/unified-architecture`.
-- **Active code layout:** New Phase 2 unified architecture code belongs in
-  `nursery/unified/` with tests in `tests/unified/`. Keep Phase 1's
-  `nursery/learner/` and existing core `tests/` intact as reusable data
-  infrastructure and regression reference.
-- The core comparison is the gain in language acquisition: `V+G+B` and `V+G`
-  versus `V` and fair video-only baselines (`CLIP-Global`, `BabyLLaVA-Nursery`)
-  on identical clips, splits, seeds, and visual backbones.
+- **Active branch & context:** Read [docs/motivation.md](docs/motivation.md),
+  [docs/design.md](docs/design.md), and [docs/planning.md](docs/planning.md)
+  before modifying code or launching runs on `research/embodied-predictive-plan`.
+  Completed earlier synthetic checkpoints (`Phase 1` and `Phase 2 U1–U6`) remain
+  preserved in Git history on `main` and `research/unified-architecture`.
+- **Active code layout:** Organize modules by function rather than chronological
+  milestone names under `nursery/{data,models,losses,training,eval,analysis}/`,
+  with declarative configs in `configs/`, thin launchers in `scripts/`, and
+  mirrored tests in `tests/{data,models,losses,training,eval,analysis}/`.
+- The core comparison tests whether embodied predictive world modeling
+  (`Sensory Change = Self-Action + World Response`, starting with `BabyView 2025.1`
+  continuous video + `200 Hz` head `IMU` + raw audio in Regime A) permanently
+  upgrades unplugged vision and language acquisition slopes beyond matched
+  `Video-only`, `Optical-Flow`, `Placebo`, `Time-Shifted`, and `EgoBabyVLM`
+  baselines without degrading grammar.
 - Every experiment is a step toward that goal. Report its result, then say what
   it means for the next step of the build. Do not turn a weak intermediate
   result into a standalone paper framing or stopping point unless asked.
@@ -63,9 +68,8 @@ line of work.
   storage for scratch work. Keep existing dataset, asset and dependency paths
   unchanged.
 - Name new study roots descriptively (for example,
-  `outputs/runs/unified_u1_parity/`) and identify conditions and seeds
-  explicitly. See the README for retained inputs and `archive/` for historical
-  Phase 1 and earlier outputs.
+  `outputs/runs/regime_a_rung1/`) and identify conditions and seeds
+  explicitly. Earlier synthetic checkpoints remain preserved on `main`.
 - Ignored does not mean disposable: preserve saved runs, datasets and licensed
   assets unless their removal is explicitly authorized.
 - Preserve unrelated and pre-existing user changes. Never delete user data or
