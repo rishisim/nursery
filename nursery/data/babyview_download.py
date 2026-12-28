@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import threading
+import time
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -270,14 +273,17 @@ def transcode_compact_video(
     height: int = 360,
     fps: int = 15,
     crf: int = 28,
+    threads: int = 2,
 ) -> Path:
-    """Create a compact MP4 (360p, 15fps, 16kHz mono audio) for Stage 0 storage efficiency."""
+    """Create a compact MP4 (360p, 15fps, 16kHz mono audio) for storage efficiency."""
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_mp4.with_suffix(".partial.mp4")
     ffmpeg = find_ffmpeg_binary()
     cmd = [
         ffmpeg,
         "-y",
+        "-threads",
+        str(threads),
         "-i",
         str(src_mp4),
         "-vf",
@@ -288,6 +294,8 @@ def transcode_compact_video(
         "veryfast",
         "-crf",
         str(crf),
+        "-threads",
+        str(threads),
         "-c:a",
         "aac",
         "-ac",
@@ -308,6 +316,68 @@ def transcode_compact_video(
         raise
 
 
+class _DatabraryTokenBox:
+    """Thread-safe holder for Databrary 2.0 access/refresh tokens during parallel downloads."""
+
+    def __init__(self, access_token: str, refresh_token: str | None = None) -> None:
+        self._lock = threading.Lock()
+        self._access = access_token
+        self._refresh = refresh_token
+
+    def get(self) -> str:
+        with self._lock:
+            return self._access
+
+    def refresh_if_stale(self, failed_token: str) -> str:
+        with self._lock:
+            if self._access != failed_token:
+                return self._access
+            if not self._refresh:
+                raise PermissionError("Databrary access_token expired and no refresh_token was provided.")
+            self._access = refresh_databrary_access_token(self._refresh)
+            return self._access
+
+
+def _download_databrary_with_retry(
+    source_link: str,
+    dest: Path,
+    token_box: _DatabraryTokenBox,
+    *,
+    max_attempts: int = 3,
+) -> Path:
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        tok = token_box.get()
+        try:
+            signed_url = resolve_databrary_presigned_url(source_link, tok)
+            _stream_download(
+                signed_url,
+                dest,
+                headers={"User-Agent": DATABRARY_BROWSER_HEADERS["User-Agent"], "Accept": "*/*"},
+                reject_html=True,
+            )
+            return dest
+        except HTTPError as exc:
+            last_exc = exc
+            if exc.code == 401:
+                token_box.refresh_if_stale(tok)
+                continue
+            if attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Download Redivis BabyView IMU zips and Databrary 2.0 Vol. 1882 files.")
     parser.add_argument("--manifest", type=Path, required=True, help="Owner-private stage0_slice_manifest.private.json")
@@ -320,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--transcripts-only", action="store_true")
     parser.add_argument("--limit", type=int, default=None, help="Download only the first N recordings (e.g. 1 for raw probe)")
     parser.add_argument("--compact-transcode", action="store_true", help="Transcode videos after download and keep raw only for #1")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent download/transcode workers (e.g. 4 on compute node)")
     args = parser.parse_args(argv)
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -331,12 +402,15 @@ def main(argv: list[str] | None = None) -> int:
     vid_dir = args.staging_root / "videos"
     compact_dir = args.staging_root / "videos_compact"
     transcript_dir = args.staging_root / "transcripts"
+    workers = max(1, int(args.workers))
 
     stats: dict[str, Any] = {
         "requested_recordings": len(recs),
         "imu_downloaded": 0,
+        "imu_errors": 0,
         "videos_downloaded": 0,
         "videos_reused_compact": 0,
+        "video_errors": 0,
         "transcript_downloaded": False,
         "blocked": [],
     }
@@ -346,9 +420,30 @@ def main(argv: list[str] | None = None) -> int:
         if not token:
             stats["blocked"].append("REDIVIS_API_TOKEN missing (needed for /api/v1/rawFiles/{fileId})")
         else:
-            for rec in recs:
-                download_redivis_imu_zip(rec, imu_dir, token)
-                stats["imu_downloaded"] += 1
+            def _fetch_imu(rec: dict[str, Any]) -> bool:
+                for attempt in range(3):
+                    try:
+                        download_redivis_imu_zip(rec, imu_dir, token)
+                        return True
+                    except Exception:
+                        if attempt < 2:
+                            time.sleep(2.0 * (attempt + 1))
+                return False
+
+            if workers == 1:
+                for rec in recs:
+                    if _fetch_imu(rec):
+                        stats["imu_downloaded"] += 1
+                    else:
+                        stats["imu_errors"] += 1
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [pool.submit(_fetch_imu, rec) for rec in recs]
+                    for fut in as_completed(futs):
+                        if fut.result():
+                            stats["imu_downloaded"] += 1
+                        else:
+                            stats["imu_errors"] += 1
 
     if not args.skip_databrary:
         db_token = read_secret_from_env_or_file("DATABRARY_ACCESS_TOKEN", args.databrary_token_file)
@@ -358,36 +453,61 @@ def main(argv: list[str] | None = None) -> int:
                 "DATABRARY_ACCESS_TOKEN missing (Databrary 2.0 uses Bearer access_token from localStorage.getItem('access_token'))"
             )
         else:
+            token_box = _DatabraryTokenBox(db_token, db_refresh)
             tr = manifest.get("transcript_asset")
             if tr and tr.get("source_link"):
-                _, db_token = download_databrary_asset(
+                _download_databrary_with_retry(
                     tr["source_link"],
                     transcript_dir / tr["file_name"],
-                    db_token,
-                    refresh_token=db_refresh,
+                    token_box,
                 )
                 stats["transcript_downloaded"] = True
+
             if not args.transcripts_only:
-                for idx, rec in enumerate(recs):
+                def _fetch_video(idx: int, rec: dict[str, Any]) -> str:
                     raw_path = vid_dir / f"{rec['unique_video_id']}.mp4"
                     comp_path = compact_dir / f"{rec['unique_video_id']}.mp4"
-                    # On resume with --compact-transcode, never re-download raw MP4s
-                    # whose compact version is already staged (except #0 which keeps raw).
                     if args.compact_transcode and idx > 0 and comp_path.exists() and comp_path.stat().st_size > 0:
-                        stats["videos_reused_compact"] += 1
-                        continue
-                    _, db_token = download_databrary_asset(
-                        rec["databrary_source_link"],
-                        raw_path,
-                        db_token,
-                        refresh_token=db_refresh,
-                    )
-                    stats["videos_downloaded"] += 1
-                    if args.compact_transcode:
-                        if not (comp_path.exists() and comp_path.stat().st_size > 0):
-                            transcode_compact_video(raw_path, comp_path)
-                        if idx > 0:
-                            raw_path.unlink(missing_ok=True)
+                        return "reused"
+                    try:
+                        _download_databrary_with_retry(rec["databrary_source_link"], raw_path, token_box)
+                        if args.compact_transcode:
+                            if not (comp_path.exists() and comp_path.stat().st_size > 0):
+                                transcode_compact_video(raw_path, comp_path, threads=2)
+                            if idx > 0:
+                                raw_path.unlink(missing_ok=True)
+                        return "downloaded"
+                    except Exception:
+                        return "error"
+
+                if workers == 1:
+                    for idx, rec in enumerate(recs):
+                        res = _fetch_video(idx, rec)
+                        if res == "reused":
+                            stats["videos_reused_compact"] += 1
+                        elif res == "downloaded":
+                            stats["videos_downloaded"] += 1
+                        else:
+                            stats["video_errors"] += 1
+                else:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futs = [pool.submit(_fetch_video, idx, rec) for idx, rec in enumerate(recs)]
+                        done_cnt = 0
+                        for fut in as_completed(futs):
+                            res = fut.result()
+                            done_cnt += 1
+                            if res == "reused":
+                                stats["videos_reused_compact"] += 1
+                            elif res == "downloaded":
+                                stats["videos_downloaded"] += 1
+                            else:
+                                stats["video_errors"] += 1
+                            if done_cnt % 25 == 0 or done_cnt == len(recs):
+                                print(
+                                    f"[download progress] {done_cnt}/{len(recs)} "
+                                    f"(downloaded={stats['videos_downloaded']}, reused={stats['videos_reused_compact']}, errors={stats['video_errors']})",
+                                    flush=True,
+                                )
 
     print(json.dumps(stats, indent=2, sort_keys=True))
     return 1 if stats["blocked"] else 0
