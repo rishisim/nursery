@@ -107,13 +107,15 @@ def _parse_optional_float(raw: str | None) -> float | None:
 def load_transcripts_by_video(
     transcript_csv: Path,
     *,
+    allowed_video_ids: set[str] | None = None,
     return_quality_stats: bool = False,
 ) -> dict[str, list[dict[str, Any]]] | tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Load BabyView transcript CSV grouped by unique_video_id (private scratch only).
 
     Automatically detects token-level BabyView CSVs (one row per word with repeated
     `utterance` / `utterance_id`) and collapses them into one entry per utterance so
-    an N-word sentence is never counted N times.
+    an N-word sentence is never counted N times. When `allowed_video_ids` is provided,
+    rows for other videos are skipped on the fly to keep memory usage low on 4.5M-row CSVs.
     """
     grouped: dict[str, list[dict[str, Any]]] = {}
     speaker_counts: Counter[str] = Counter()
@@ -131,11 +133,35 @@ def load_transcripts_by_video(
             None,
         )
         onset_col = next(
-            (lower[k] for k in ("utterance_start", "start_time", "onset", "start", "start_sec", "timestamp_start") if k in lower),
+            (
+                lower[k]
+                for k in (
+                    "utterance_start",
+                    "token_start_time",
+                    "start_time",
+                    "onset",
+                    "start",
+                    "start_sec",
+                    "timestamp_start",
+                )
+                if k in lower
+            ),
             None,
         )
         end_col = next(
-            (lower[k] for k in ("utterance_end", "end_time", "offset", "end", "end_sec", "timestamp_end") if k in lower),
+            (
+                lower[k]
+                for k in (
+                    "utterance_end",
+                    "token_end_time",
+                    "end_time",
+                    "offset",
+                    "end",
+                    "end_sec",
+                    "timestamp_end",
+                )
+                if k in lower
+            ),
             None,
         )
         text_col = next(
@@ -179,12 +205,14 @@ def load_transcripts_by_video(
             )
 
         for row in reader:
-            total_raw_rows += 1
             raw_vid = (row.get(vid_col) or "").strip()
             match = REC_ID_RE.search(raw_vid)
             uvid = match.group(0) if match else raw_vid
             if not uvid:
                 continue
+            if allowed_video_ids is not None and uvid not in allowed_video_ids:
+                continue
+            total_raw_rows += 1
             onset = _parse_optional_float(row.get(onset_col))
             if onset is None:
                 continue

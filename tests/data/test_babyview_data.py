@@ -208,17 +208,36 @@ def test_token_level_transcripts_grouped_and_confidence_filtered(tmp_path: Path)
     tcsv = tmp_path / "babyview_transcripts.csv"
     with tcsv.open("w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["video_id", "token", "utterance", "start", "end", "confidence", "speaker"])
+        w.writerow(
+            [
+                "video_id",
+                "token_id",
+                "utterance_id",
+                "utterance",
+                "token_num",
+                "token",
+                "token_start_time",
+                "token_end_time",
+                "speaker",
+                "score",
+            ]
+        )
         utt1 = "Look at the big red ball right there"
         for i, tok in enumerate(utt1.split()):
-            w.writerow(["recAAAAAAAAAA1", tok, utt1, 10.0 + i * 0.2, 10.15 + i * 0.2, 0.9, "FEM"])
+            w.writerow(["recAAAAAAAAAA1", i, "u1", utt1, i, tok, 10.0 + i * 0.2, 10.15 + i * 0.2, "FEM", 0.9])
         utt2 = "Good job sweetie"
         for i, tok in enumerate(utt2.split()):
-            w.writerow(["recAAAAAAAAAA1", tok, utt2, 25.0 + i * 0.2, 25.15 + i * 0.2, 0.85, "FEM"])
-        w.writerow(["recAAAAAAAAAA1", "ball", "ball", 30.0, 30.2, 0.2, "FEM"])
-        w.writerow(["recAAAAAAAAAA1", "cup", "cup", 35.0, 35.3, 0.8, "KCHI"])
+            w.writerow(["recAAAAAAAAAA1", i, "u2", utt2, i, tok, 25.0 + i * 0.2, 25.15 + i * 0.2, "FEM", 0.85])
+        w.writerow(["recAAAAAAAAAA1", 0, "u3", "ball", 0, "ball", 30.0, 30.2, "FEM", 0.2])
+        w.writerow(["recAAAAAAAAAA1", 0, "u4", "cup", 0, "cup", 35.0, 35.3, "KCHI", 0.8])
+        # Unrelated video row should be filtered out by allowed_video_ids
+        w.writerow(["recZZZZZZZZZZ9", 0, "u9", "dog", 0, "dog", 5.0, 5.2, "FEM", 0.95])
 
-    grouped, qstats = load_transcripts_by_video(tcsv, return_quality_stats=True)
+    grouped, qstats = load_transcripts_by_video(
+        tcsv,
+        allowed_video_ids={"recAAAAAAAAAA1"},
+        return_quality_stats=True,
+    )
     assert qstats["detected_schema"] == "token_level_grouped"
     assert qstats["total_raw_rows"] == 13
     assert qstats["total_grouped_utterances"] == 4

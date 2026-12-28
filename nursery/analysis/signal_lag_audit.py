@@ -341,7 +341,12 @@ def run_signal_lag_audit(
     if max_recordings is not None:
         recs = recs[:max_recordings]
 
-    transcripts_map, transcript_quality = load_transcripts_by_video(transcript_csv, return_quality_stats=True)
+    target_uvids = {rec["unique_video_id"] for rec in recs}
+    transcripts_map, transcript_quality = load_transcripts_by_video(
+        transcript_csv,
+        allowed_video_ids=target_uvids,
+        return_quality_stats=True,
+    )
     imu_dir = staging_root / "imu_zips"
     vid_dir = staging_root / "videos"
     compact_dir = staging_root / "videos_compact"
