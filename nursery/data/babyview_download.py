@@ -148,8 +148,8 @@ def _stream_download(
         raise
 
 
-def refresh_databrary_access_token(refresh_token: str, *, timeout: int = 30) -> str:
-    """Exchange a Databrary 2.0 refresh_token for a fresh access_token."""
+def refresh_databrary_access_token(refresh_token: str, *, timeout: int = 30) -> tuple[str, str | None]:
+    """Exchange a Databrary 2.0 refresh_token for a fresh access_token (and optional rotated refresh_token)."""
     url = f"{DATABRARY_API_BASE}/refresh-token/"
     body = json.dumps({"refresh": refresh_token}).encode("utf-8")
     headers = {**DATABRARY_BROWSER_HEADERS, "Content-Type": "application/json"}
@@ -159,7 +159,8 @@ def refresh_databrary_access_token(refresh_token: str, *, timeout: int = 30) -> 
     new_token = payload.get("access") or payload.get("access_token")
     if not new_token:
         raise PermissionError("Databrary token refresh response did not include an access token.")
-    return str(new_token)
+    new_refresh = payload.get("refresh") or payload.get("refresh_token")
+    return str(new_token), (str(new_refresh) if new_refresh else None)
 
 
 def resolve_databrary_presigned_url(
@@ -236,7 +237,7 @@ def download_databrary_asset(
         signed_url = resolve_databrary_presigned_url(source_link, token)
     except HTTPError as exc:
         if exc.code == 401 and refresh_token:
-            token = refresh_databrary_access_token(refresh_token)
+            token, _ = refresh_databrary_access_token(refresh_token)
             signed_url = resolve_databrary_presigned_url(source_link, token)
         else:
             raise PermissionError(
@@ -334,7 +335,10 @@ class _DatabraryTokenBox:
                 return self._access
             if not self._refresh:
                 raise PermissionError("Databrary access_token expired and no refresh_token was provided.")
-            self._access = refresh_databrary_access_token(self._refresh)
+            new_access, new_refresh = refresh_databrary_access_token(self._refresh)
+            self._access = new_access
+            if new_refresh:
+                self._refresh = new_refresh
             return self._access
 
 
@@ -490,11 +494,22 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             stats["video_errors"] += 1
                 else:
+                    tier_totals: dict[str, int] = {}
+                    tier_done: dict[str, int] = {}
+                    tier_announced: set[str] = set()
+                    for rec in recs:
+                        t_name = str(rec.get("prefix_tier") or "")
+                        if t_name:
+                            tier_totals[t_name] = tier_totals.get(t_name, 0) + 1
                     with ThreadPoolExecutor(max_workers=workers) as pool:
-                        futs = [pool.submit(_fetch_video, idx, rec) for idx, rec in enumerate(recs)]
+                        fut_to_tier = {
+                            pool.submit(_fetch_video, idx, rec): str(rec.get("prefix_tier") or "")
+                            for idx, rec in enumerate(recs)
+                        }
                         done_cnt = 0
-                        for fut in as_completed(futs):
+                        for fut in as_completed(fut_to_tier):
                             res = fut.result()
+                            t_name = fut_to_tier[fut]
                             done_cnt += 1
                             if res == "reused":
                                 stats["videos_reused_compact"] += 1
@@ -502,7 +517,16 @@ def main(argv: list[str] | None = None) -> int:
                                 stats["videos_downloaded"] += 1
                             else:
                                 stats["video_errors"] += 1
-                            if done_cnt % 25 == 0 or done_cnt == len(recs):
+                            if t_name:
+                                tier_done[t_name] = tier_done.get(t_name, 0) + 1
+                                if tier_done[t_name] == tier_totals[t_name] and t_name not in tier_announced:
+                                    tier_announced.add(t_name)
+                                    print(
+                                        f"[prefix tier complete] {t_name} ({tier_done[t_name]} videos; "
+                                        f"overall {done_cnt}/{len(recs)}, errors={stats['video_errors']})",
+                                        flush=True,
+                                    )
+                            if done_cnt % 50 == 0 or done_cnt == len(recs):
                                 print(
                                     f"[download progress] {done_cnt}/{len(recs)} "
                                     f"(downloaded={stats['videos_downloaded']}, reused={stats['videos_reused_compact']}, errors={stats['video_errors']})",

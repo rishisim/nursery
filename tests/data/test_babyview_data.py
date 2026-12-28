@@ -24,6 +24,7 @@ from nursery.data.babyview_download import (
     verify_md5,
 )
 from nursery.data.babyview_index import (
+    build_nested_prefix_manifest,
     join_redivis_and_databrary,
     parse_percent_english,
     require_outside_repo,
@@ -124,6 +125,23 @@ def test_join_and_stratified_balanced_slice(tmp_path: Path):
 
     with pytest.raises(ValueError):
         select_balanced_slice(joined, target_hours=0.0)
+
+    nested, n_sum = build_nested_prefix_manifest(
+        joined,
+        primary_min_percent_english=80.0,
+        include_extra_bv_main=True,
+        seed=0,
+        val_subjects=0,
+        test_subjects=1,
+    )
+    # 3 primary (>=80% English) recordings come before the 1 extra (<80% English) BV-main recording
+    assert len(nested) == 4
+    assert [r["prefix_tier"] for r in nested][-1] == "extra_bv_main"
+    assert n_sum["primary_recordings"] == 3
+    assert n_sum["split_subject_counts"]["test"] == 1
+    assert n_sum["split_subject_counts"]["train"] == 1
+    # Verify opening order matches select_balanced_slice(seed=0) so Stage 0 downloads are reused
+    assert [r["unique_video_id"] for r in nested[:2]] == [r["unique_video_id"] for r in sel]
 
 
 def test_download_databrary2_endpoints_tokens_and_md5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

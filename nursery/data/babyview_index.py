@@ -353,14 +353,171 @@ def select_balanced_slice(
     return selected, slice_summary
 
 
+def build_nested_prefix_manifest(
+    joined_records: list[dict[str, Any]],
+    *,
+    primary_min_percent_english: float = 80.0,
+    include_extra_bv_main: bool = True,
+    seed: int = 0,
+    dataset: str = "BV-main",
+    val_subjects: int = 2,
+    test_subjects: int = 2,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Order the full eligible BV-main + IMU corpus into child-balanced nested prefixes.
+
+    Ordering guarantees:
+    1. All primary English-majority (`>= primary_min_percent_english`) recordings are
+       round-robined across children with `seed` so every cumulative prefix
+       (10% -> 25% -> 50% -> 100%) is balanced across children AND strictly nested.
+    2. Recordings matching our initial 60s-1800s balanced slice come first so already
+       downloaded Stage 0 files are reused immediately with zero duplicate downloads.
+    3. Every child is assigned to a strictly child-disjoint split (`train`, `val`, `test`)
+       so evaluation never leaks households across splits.
+    4. Optional remaining BV-main IMU recordings (below `primary_min_percent_english`)
+       are appended at the end (`tier="extra_bv_main"`) so they never delay 10%-100%.
+    """
+    all_bv_imu = [
+        r
+        for r in joined_records
+        if r["imu_available"]
+        and r["imu_file_id"]
+        and r["databrary_matched"]
+        and r["databrary_source_link"]
+        and (not dataset or r["dataset"] == dataset)
+    ]
+
+    primary_pool = [
+        r
+        for r in all_bv_imu
+        if r["percent_english"] is not None and r["percent_english"] >= primary_min_percent_english
+    ]
+    extra_pool = [
+        r
+        for r in all_bv_imu
+        if r["percent_english"] is None or r["percent_english"] < primary_min_percent_english
+    ]
+
+    # Separate standard-duration (60..1800s) primary recordings first so the opening
+    # prefix aligns with Stage 0's exact round-robin ordering, then append any very
+    # short/long primary recordings in round-robin order.
+    def _round_robin(pool: list[dict[str, Any]], rr_seed: int) -> list[dict[str, Any]]:
+        by_sub: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for rec in pool:
+            by_sub[rec["subject_id"]].append(rec)
+        rng = random.Random(rr_seed)
+        sids = sorted(by_sub.keys())
+        for sid in sids:
+            by_sub[sid].sort(key=lambda r: (r["recording_date"], r["unique_video_id"]))
+            rng.shuffle(by_sub[sid])
+        rng.shuffle(sids)
+        out: list[dict[str, Any]] = []
+        cursors = {sid: 0 for sid in sids}
+        progressed = True
+        while progressed:
+            progressed = False
+            for sid in sids:
+                i = cursors[sid]
+                if i < len(by_sub[sid]):
+                    out.append(by_sub[sid][i])
+                    cursors[sid] = i + 1
+                    progressed = True
+        return out
+
+    primary_std = [r for r in primary_pool if 60.0 <= r["duration_sec"] <= 1800.0]
+    primary_edge = [r for r in primary_pool if not (60.0 <= r["duration_sec"] <= 1800.0)]
+    ordered_primary = _round_robin(primary_std, seed) + _round_robin(primary_edge, seed + 1)
+
+    # Strictly child-disjoint train/val/test assignment over primary subjects.
+    primary_subjects = sorted({r["subject_id"] for r in ordered_primary})
+    split_rng = random.Random(seed + 101)
+    shuffled_subjects = list(primary_subjects)
+    split_rng.shuffle(shuffled_subjects)
+    n_subj = len(shuffled_subjects)
+    n_test = min(test_subjects, max(0, n_subj - 1))
+    n_val = min(val_subjects, max(0, n_subj - n_test - 1))
+    test_set = set(shuffled_subjects[:n_test])
+    val_set = set(shuffled_subjects[n_test : n_test + n_val])
+
+    def _split_of(sid: str) -> str:
+        if sid in test_set:
+            return "test"
+        if sid in val_set:
+            return "val"
+        return "train"
+
+    total_primary_sec = sum(r["duration_sec"] for r in ordered_primary)
+    tier_cutoffs = [
+        ("10%", 0.10 * total_primary_sec),
+        ("25%", 0.25 * total_primary_sec),
+        ("50%", 0.50 * total_primary_sec),
+        ("100%", total_primary_sec + 1.0),
+    ]
+
+    ordered: list[dict[str, Any]] = []
+    cum_sec = 0.0
+    tier_counts: Counter[str] = Counter()
+    tier_hours: defaultdict[str, float] = defaultdict(float)
+    split_hours: defaultdict[str, float] = defaultdict(float)
+    split_counts: Counter[str] = Counter()
+
+    for rec in ordered_primary:
+        cum_sec += rec["duration_sec"]
+        tier = next(name for name, limit in tier_cutoffs if cum_sec <= limit)
+        split = _split_of(rec["subject_id"])
+        enriched = {**rec, "prefix_tier": tier, "split": split}
+        ordered.append(enriched)
+        tier_counts[tier] += 1
+        tier_hours[tier] += rec["duration_sec"] / 3600.0
+        split_counts[split] += 1
+        split_hours[split] += rec["duration_sec"] / 3600.0
+
+    if include_extra_bv_main and extra_pool:
+        for rec in _round_robin(extra_pool, seed + 2):
+            enriched = {**rec, "prefix_tier": "extra_bv_main", "split": "extra"}
+            ordered.append(enriched)
+            tier_counts["extra_bv_main"] += 1
+            tier_hours["extra_bv_main"] += rec["duration_sec"] / 3600.0
+
+    cum_hours_by_tier: dict[str, float] = {}
+    running_h = 0.0
+    for tname in ("10%", "25%", "50%", "100%", "extra_bv_main"):
+        if tname in tier_hours:
+            running_h += tier_hours[tname]
+            cum_hours_by_tier[tname] = round(running_h, 2)
+
+    nested_summary = {
+        "total_recordings": len(ordered),
+        "total_hours": round(sum(r["duration_sec"] for r in ordered) / 3600.0, 2),
+        "primary_hours": round(total_primary_sec / 3600.0, 2),
+        "primary_recordings": len(ordered_primary),
+        "primary_unique_subjects": len(primary_subjects),
+        "split_subject_counts": {
+            "train": len(primary_subjects) - len(val_set) - len(test_set),
+            "val": len(val_set),
+            "test": len(test_set),
+        },
+        "split_recording_counts": dict(sorted(split_counts.items())),
+        "split_hours": {k: round(v, 2) for k, v in sorted(split_hours.items())},
+        "tier_recording_counts": dict(tier_counts),
+        "tier_cumulative_hours": cum_hours_by_tier,
+        "total_imu_zip_gb": round(sum(r["imu_size_bytes"] for r in ordered) / 1e9, 2),
+        "primary_min_percent_english": primary_min_percent_english,
+        "include_extra_bv_main": include_extra_bv_main,
+        "seed": seed,
+    }
+    return ordered, nested_summary
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Join Redivis v1.0 & Databrary Vol. 1882 and select a balanced slice.")
+    parser = argparse.ArgumentParser(description="Join Redivis v1.0 & Databrary Vol. 1882 and build balanced manifests.")
     parser.add_argument("--redivis-recordings", type=Path, required=True)
     parser.add_argument("--redivis-imu-files", type=Path, required=True)
     parser.add_argument("--databrary-volume", type=Path, required=True)
     parser.add_argument("--babyview-metadata", type=Path, default=None)
+    parser.add_argument("--nested-prefixes", action="store_true", help="Build full 10%->25%->50%->100% child-balanced queue")
     parser.add_argument("--target-hours", type=float, default=75.0)
     parser.add_argument("--min-percent-english", type=float, default=80.0)
+    parser.add_argument("--no-extra-bv-main", action="store_true", help="Exclude <min-percent-english BV-main recordings")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-private-manifest", type=Path, required=True)
     parser.add_argument("--out-aggregate-summary", type=Path, required=True)
@@ -372,18 +529,29 @@ def main(argv: list[str] | None = None) -> int:
         args.databrary_volume,
         args.babyview_metadata,
     )
-    selected, slice_summary = select_balanced_slice(
-        joined,
-        target_hours=args.target_hours,
-        min_percent_english=args.min_percent_english,
-        seed=args.seed,
-    )
-    agg["selected_slice"] = slice_summary
+    if args.nested_prefixes:
+        selected, manifest_summary = build_nested_prefix_manifest(
+            joined,
+            primary_min_percent_english=args.min_percent_english,
+            include_extra_bv_main=not args.no_extra_bv_main,
+            seed=args.seed,
+        )
+        agg["nested_prefix_queue"] = manifest_summary
+        summary_key = "nested_summary"
+    else:
+        selected, manifest_summary = select_balanced_slice(
+            joined,
+            target_hours=args.target_hours,
+            min_percent_english=args.min_percent_english,
+            seed=args.seed,
+        )
+        agg["selected_slice"] = manifest_summary
+        summary_key = "slice_summary"
 
     private_payload = {
-        "schema_version": 1,
+        "schema_version": 2 if args.nested_prefixes else 1,
         "warning": "RESTRICTED DATABRARY/BABYVIEW MANIFEST — OWNER-PRIVATE STORAGE ONLY",
-        "slice_summary": slice_summary,
+        summary_key: manifest_summary,
         "transcript_asset": aux_csvs.get("babyview-transcripts-2025.2.csv"),
         "auxiliary_csv_assets": aux_csvs,
         "recordings": selected,
