@@ -1,4 +1,4 @@
-"""Authenticated Stage 0 downloader for Redivis IMU zips and Databrary Vol. 1882 files.
+"""Authenticated downloader for Redivis BabyView IMU zips and Databrary Vol. 1882 files.
 
 Never bypasses access controls and never logs tokens or credentials:
 - Redivis raw file downloads require REDIVIS_API_TOKEN (or --redivis-token-file).
@@ -80,6 +80,8 @@ def read_secret_from_env_or_file(env_name: str, file_path: Path | None) -> str |
     """Load and normalize a token or cookie from an environment variable or owner-private file."""
     raw = ""
     if file_path is not None:
+        if not file_path.exists():
+            return None
         raw = file_path.read_text(encoding="utf-8")
     else:
         raw = os.environ.get(env_name, "")
@@ -307,7 +309,7 @@ def transcode_compact_video(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Download Stage 0 Redivis IMU zips and Databrary 2.0 Vol. 1882 files.")
+    parser = argparse.ArgumentParser(description="Download Redivis BabyView IMU zips and Databrary 2.0 Vol. 1882 files.")
     parser.add_argument("--manifest", type=Path, required=True, help="Owner-private stage0_slice_manifest.private.json")
     parser.add_argument("--staging-root", type=Path, required=True, help="Owner-private scratch root")
     parser.add_argument("--redivis-token-file", type=Path, default=None)

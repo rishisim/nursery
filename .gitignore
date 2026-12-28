@@ -15,11 +15,11 @@ __pycache__/
 artifacts/
 cache/
 checkpoints/
-data/
+/data/
 downloads/
 logs/
 media/
-models/
+/models/
 output/
 outputs/
 rendered/

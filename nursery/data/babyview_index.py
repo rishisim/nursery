@@ -1,4 +1,4 @@
-"""Join Redivis BabyView IMU v1.0 with Databrary Vol. 1882 and build a Stage 0 slice.
+"""Join Redivis BabyView IMU v1.0 with Databrary Vol. 1882 and build balanced slices.
 
 Strict DMSP boundary:
 - Detailed per-recording manifests (containing subject IDs, file IDs, or Databrary
@@ -261,7 +261,7 @@ def join_redivis_and_databrary(
     return joined, aux_csvs, summary
 
 
-def select_stage0_slice(
+def select_balanced_slice(
     joined_records: list[dict[str, Any]],
     *,
     target_hours: float = 75.0,
@@ -271,9 +271,9 @@ def select_stage0_slice(
     seed: int = 0,
     dataset: str = "BV-main",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Select a deterministic, child-stratified Stage 0 slice of ~50-100 h.
+    """Select a deterministic, child-stratified slice of target_hours.
 
-    Round-robins across eligible children so no single household dominates Stage 0.
+    Round-robins across eligible children so no single household dominates the slice.
     """
     if target_hours <= 0:
         raise ValueError("target_hours must be positive")
@@ -354,7 +354,7 @@ def select_stage0_slice(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Join Redivis v1.0 & Databrary Vol. 1882 and select Stage 0 slice.")
+    parser = argparse.ArgumentParser(description="Join Redivis v1.0 & Databrary Vol. 1882 and select a balanced slice.")
     parser.add_argument("--redivis-recordings", type=Path, required=True)
     parser.add_argument("--redivis-imu-files", type=Path, required=True)
     parser.add_argument("--databrary-volume", type=Path, required=True)
@@ -372,13 +372,13 @@ def main(argv: list[str] | None = None) -> int:
         args.databrary_volume,
         args.babyview_metadata,
     )
-    selected, slice_summary = select_stage0_slice(
+    selected, slice_summary = select_balanced_slice(
         joined,
         target_hours=args.target_hours,
         min_percent_english=args.min_percent_english,
         seed=args.seed,
     )
-    agg["stage0_slice"] = slice_summary
+    agg["selected_slice"] = slice_summary
 
     private_payload = {
         "schema_version": 1,
