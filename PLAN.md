@@ -1,7 +1,11 @@
 # Current Nursery plan (`research/unified-architecture`)
 
-Start with [docs/unified/CONTEXT.md](docs/unified/CONTEXT.md) for the full
-scientific rationale, locked architecture, and fairness contract for Phase 2.
+Start with [docs/unified/CONTEXT.md](docs/unified/CONTEXT.md) for the Phase 2
+scientific rationale, locked architecture, and fairness contract. Active
+next-phase motivation, architecture design, and experimental planning have moved
+to [docs/motivation.md](docs/motivation.md), [docs/design.md](docs/design.md),
+and [docs/planning.md](docs/planning.md). Phase 2 `U6` history remains
+preserved on `research/unified-architecture` (`e0081c2d`).
 
 ## Active objective
 
@@ -47,7 +51,7 @@ upgraded to a zero-web-data infant visual backbone.
 | **U3** | [Fair baselines & flagship curves](docs/unified/step_u3_fair_baselines.md) | Fair video-only **`CLIP-Global`** and **`BabyLLaVA-Nursery`** across `63–630` clips (135 runs, 5 seeds). *Figures: flagship 4-curve plot (`V+G+B`, `V+G`, `V`, `Other architectures`) per rung.* | Completed & locked (`da1d13e7`) |
 | **U4** | [Grammar, fluency & shaping](docs/unified/step_u4_generative_and_grammar.md) | Prompted grounded completion, Nursery-BLiMP minimal-pair grammaticality, perplexity, and body-removed transfer (30 locked 630-clip checkpoints). *Figures: grammar/fluency scorecard + 3D action trajectory.* | Completed & locked (`685a2e24`) |
 | **U5** | [BabyView visual backbone](docs/unified/step_u5_babyview_backbone.md) | Swap cached `dinov2-base` for Stanford's zero-web-data [`mcxfrank/babyview-dino-vitb16`](https://huggingface.co/collections/mcxfrank/babyview-dino-models); run final zero-web-data flagship curves (145/145 runs). *Figures: final flagship curves + U5 vs. U3 comparison.* | Completed & locked (145/145; `V+G+B`: N=`46.1%`, A=`72.3%`, PO=`83.6%`) |
-| **U6** | [Developmental comparison](docs/unified/step_u6_developmental_comparison.md) | **Wordbank AoA audit** (continuous `auc_norm`/`mean_acc`, freq-controlled OLS, censoring & power limits, S-curve slope check), **DevBench/Konkle transfer** (both `1w→4i` & `1i→4w`), and **gaze-mechanism ablations** (18 runs on U3 & U5). | Completed & audited (see honest power/censoring caveats) |
+| **U6** | *Archived (`e0081c2d`)* | Historical **Wordbank AoA audit**, **DevBench/Konkle transfer**, and **gaze-mechanism ablations** (preserved on `research/unified-architecture` `e0081c2d`; superseded by [docs/design.md](docs/design.md) and [docs/planning.md](docs/planning.md)). | Archived (`e0081c2d`) |
 
 ## Decisions to keep consistent
 
@@ -66,7 +70,7 @@ upgraded to a zero-web-data infant visual backbone.
 - **Controls & reporting:** Keep shuffled-body alignment controls at `158` and
   `630` clips; report separate curves per rung with 95% joint seed + clip CIs;
   log all-extra-inputs-removed and picture/DevBench transfer separately.
-- **Post-U6 exploration triggers:** Keep Phase 3 architecture, simulator, and scaling expansions out of `U1–U6`; once Step U6 completes, start from [Phase 3 Roadmap](docs/literature/phase3_roadmap.md) alongside [H-Net Dynamic Chunking](docs/literature/hnet_dynamic_chunking.md) and [JEPA & Anti-Collapse Cross-Modal Learning](docs/literature/jepa_anticollapse_crossmodal.md).
+- **Post-U6 exploration triggers:** Keep Phase 3 architecture, simulator, and scaling expansions out of `U1–U6`; active planning now lives in [docs/design.md](docs/design.md) and [docs/planning.md](docs/planning.md), alongside [Phase 3 Roadmap](docs/literature/phase3_roadmap.md), [H-Net Dynamic Chunking](docs/literature/hnet_dynamic_chunking.md), and [JEPA & Anti-Collapse Cross-Modal Learning](docs/literature/jepa_anticollapse_crossmodal.md).
 
 ## Archived Phase 1 reference
 

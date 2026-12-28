@@ -127,4 +127,4 @@ modalities are simply masked out) with **no separate modality-gate MLP, no
 | U3 | [step_u3_fair_baselines.md](step_u3_fair_baselines.md) | Fair `CLIP-Global` & `BabyLLaVA-Nursery` baselines; **flagship 4-curve acquisition plot** (`V+G+B`, `V+G`, `V`, `Other architectures`). |
 | U4 | [step_u4_generative_and_grammar.md](step_u4_generative_and_grammar.md) | Minimal-pair grammar, generative fluency, body-removed cross-modal shaping; **3D Embedding Trajectory** across epochs. |
 | U5 | [step_u5_babyview_backbone.md](step_u5_babyview_backbone.md) | Swap to `mcxfrank/babyview-dino-vitb16` (zero web data); final flagship curves + **3D Experience × Alignment × Accuracy** surface. |
-| U6 | [step_u6_developmental_comparison.md](step_u6_developmental_comparison.md) | Wordbank AoA + DevBench transfer; **Model Mastery vs. Wordbank AoA** scatter + **Vocabulary Growth Acceleration** curve. |
+| U6 | *Archived (`e0081c2d`)* | Historical Wordbank AoA + DevBench transfer (preserved on `research/unified-architecture` `e0081c2d`; active design & planning moved to [docs/design.md](../design.md) and [docs/planning.md](../planning.md)). |
