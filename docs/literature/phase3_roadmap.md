@@ -2,7 +2,7 @@
 
 **Status:** Deferred / parked for Phase 3+ (do not integrate until Phase 2 Steps U5–U6 complete and lock).
 **Date reviewed:** 2026-12-13
-**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md) · [PLAN.md](../../PLAN.md) · [JEPA & Anti-Collapse](jepa_anticollapse_crossmodal.md) · [H-Net Dynamic Chunking](hnet_dynamic_chunking.md) · [Archived Modular Motion Report](../../archive/NURSERY_REPORT.md)
+**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md) · [planning.md](../planning.md) · [JEPA & Anti-Collapse](jepa_anticollapse_crossmodal.md) · [H-Net Dynamic Chunking](hnet_dynamic_chunking.md) · [Archived Modular Motion Report](../../archive/NURSERY_REPORT.md)
 
 ---
 
@@ -49,7 +49,7 @@ Upgrade in two clean stages:
   4. *Motion Fusion → Physics Execution (`InterMimic` / `MIMo` in Isaac Lab / MuJoCo):* Reconcile infant body + hand targets before physics execution so mass, friction, compliance, and support **causally alter kinematics and RGB**, rather than sitting as post-hoc analytical channels.
 
 ### Pillar 3 — Real Baby Datasets, `EgoBabyVLM` Leaderboard & "Phantom Body" Sim-to-Real Bridge
-- **Direct Leaderboard Comparison:** Train and evaluate the general architecture directly on real **BabyView** (`Databrary Project 15815`, following controlled-data governance in [AGENTS.md](../../AGENTS.md)) and **`EgoBabyVLM` / `Machine-DevBench`** (`facebookresearch/egobabyvlm`) against `CLIP+` and `BabyLLaVA` on identical naturalistic inputs.
+- **Direct Leaderboard Comparison:** Train and evaluate the general architecture directly on real **BabyView** (`Databrary Project 15815`, following controlled-data governance in Databrary #15815 DMSP) and **`EgoBabyVLM` / `Machine-DevBench`** (`facebookresearch/egobabyvlm`) against `CLIP+` and `BabyLLaVA` on identical naturalistic inputs.
 - **"Phantom Body" Cross-Modal Imputation:** Apply the Nursery-trained `Vision → Latent Gaze/Body/Force` world-model predictor zero-shot to real head-cam video (`BabyView` / `SAYCam`) to test whether imputed embodied latents accelerate real-world infant transcript grounding.
 
 ### Pillar 4 — Human Developmental Learning-Rate, Imperfection & Scaling Laws (Extending U6)

@@ -219,17 +219,17 @@ From `Databrary 15815 Data Management and Sharing Plan.docx` (PI **Dr. Yi Ding**
 
 ## 6. Code Reuse vs. From-Scratch Advice & Repository Audit
 
-### 6.1 Grounded Module-by-Module Reuse Map (`docs/design.md` Section 4 & `AGENTS.md`)
-Phase 1 (`nursery/learner/`, `nursery/simulator/`, `nursery/speech/`, `configs/`) and core `tests/` remain intact per [`AGENTS.md`](../AGENTS.md) as reusable infrastructure and regression reference. Inside the new predictive architecture, only genuinely clean, confound-free engineering primitives carry forward:
+### 6.1 Grounded Module-by-Module Reuse Map (`docs/design.md` Section 4)
+Phase 1 (`nursery/learner/`, `nursery/simulator/`, `nursery/speech/`, `configs/`) and core `tests/` remain preserved on `main` as historical infrastructure and regression reference. Inside the new predictive architecture, only genuinely clean, confound-free engineering primitives carry forward:
 
 | Existing Module / Asset | Verdict | Exact Technical Rationale |
 |---|---|---|
-| `nursery/common.py` | **Reuse as-is** | Provides `REPO` and `_output_directory()` git-ignored safety guard required by [`AGENTS.md`](../AGENTS.md). |
+| `nursery/common.py` | **Reuse as-is** | Provides `REPO` and `_output_directory()` git-ignored safety guard. |
 | `scripts/juno/stage_caches.py` | **Reuse pattern / adapt** | Node-local `/lwork` NVMe staging (`local_free()`, `ExitStack`, `SIGTERM` handling) applies directly to Juno H100/H200 Slurm runs; strip `U1–U3` task CLI assumptions. |
 | `nursery/learner/losses.py` (`weighted_nce`) | **Reuse `weighted_nce`; replace `soft_pool`** | Symmetric `InfoNCE` helper is sound; `soft_pool` is superseded by `Causal Norton` Partial Optimal Transport + percentile dustbin + causal mask `S[clip > word_time] = -∞`. |
 | `nursery/learner/embed.py`, `acquisition_data.py`, `evaluate.py` | **Reuse engineering patterns only** | Reuse `sha256` provenance manifests, atomic `.partial` writes, and entity-disjoint split validation (`_source_keys`). Do NOT reuse GRAB/`s8` parquet schemas or frozen `dinov2-base` `16×16` grid assumptions for Regime A continuous video. |
 | `nursery/unified/{train,evaluate,u2_data,u4_eval}.py` | **Write from scratch (reuse `choice_credits` pattern only)** | `u2_data.py` and `u4_eval.py` are GRAB-synthetic specific; `train.py` and `evaluate.py` wrap the old 3-stream `Soft-MIL` protocol. Only the split-credit tie-breaking helper `choice_credits(..., atol=1e-6)` (`nursery/unified/evaluate.py:65-70`) is worth reusing. |
-| `nursery/simulator/`, `nursery/speech/`, `configs/` | **Keep intact; do NOT use for Regime A** | Preserved untouched for Phase 1 regression per [`AGENTS.md`](../AGENTS.md). Never used for `BabyView` Regime A; if Regime B later selects Option B3, it must eliminate the `24°` Blender telephoto zoom (`closeup.py`) and `7/7` room overlap first. |
+| `nursery/simulator/`, `nursery/speech/`, `configs/` | **Preserved on `main`; do NOT use for Regime A** | Preserved untouched on `main` for Phase 1 regression. Never used for `BabyView` Regime A; if Regime B later selects Option B3, it must eliminate the `24°` Blender telephoto zoom (`closeup.py`) and `7/7` room overlap first. |
 | `nursery/unified/model.py` (`UnifiedEmbodiedLearner`) | **Write from scratch** | Hard-wired 3-stream `[vis, temp, body]` `Soft-MIL` + shared-projection `24°` close-up + `0.2 L_LM` visual prefix sharing. Cannot support `Causal 3D-RoPE ViT`, Predictor-only `IMU Δa`, `LeJEPA + SIGReg + SADL`, or `Causal Norton`. |
 | `nursery/unified/sensory.py` (`StaticVisionGaze`, `TemporalVideoStream`, `BodyStream`) | **Write from scratch** | `±5s` `BiGRU` is non-causal (would leak post-word reactive gaze on real `BabyView` video); `BodyStream` reads center `states[:, 5]` at test time rather than shaping vision during pretraining. |
 | `nursery/unified/language.py` (`CausalLanguage`) | **Write from scratch (or clean pure-LM subset)** | Strip `prefix`, `prefix_position`, and `ctx_proj` retrieval residual; build clean `Pure Causal LM` (Track 2) + optional separate `Norton`-gated cross-attention decoder. |
@@ -240,4 +240,4 @@ Phase 1 (`nursery/learner/`, `nursery/simulator/`, `nursery/speech/`, `configs/`
 - **Preserved Phase 1–2 checkpoint on `main` (and `research/unified-architecture` @ `e0081c2d`):** Keeps the complete `U1–U6` unified-learner checkpoint, public showcase figures, `nursery/{learner,simulator,speech,unified}/`, `archive/`, and historical scripts permanently preserved on `main` (alongside `research/embodied` @ `c13380b4`).
 - **Clean active branch (`research/embodied-predictive-plan`):**
   - Strips legacy Phase 1–2 modules, synthetic simulator assets, and milestone scripts so the active codebase follows a clean functional layout: `nursery/{data,models,losses,training,eval,analysis}/`, `configs/`, `scripts/`, and mirrored `tests/{data,analysis}/`.
-  - Keeps [`README.md`](../README.md), [`PLAN.md`](../PLAN.md), [`AGENTS.md`](../AGENTS.md), [`docs/motivation.md`](motivation.md), [`docs/design.md`](design.md), **`docs/planning.md`**, [`scripts/plot_planning_figures.py`](../scripts/plot_planning_figures.py), and `docs/figures/*.png` aligned with zero broken relative links.
+  - Keeps [`README.md`](../README.md), [`docs/motivation.md`](motivation.md), [`docs/design.md`](design.md), **`docs/planning.md`**, [`scripts/plot_planning_figures.py`](../scripts/plot_planning_figures.py), and `docs/figures/*.png` aligned with zero broken relative links.

@@ -2,7 +2,7 @@
 
 **Status:** Deferred / bookmarked for Phase 3+ (do not add during Phase 2 Steps U1–U6).
 **Date reviewed:** 2026-12-12
-**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md) · [PLAN.md](../../PLAN.md)
+**Related Nursery docs:** [Phase 2 Context](../unified/CONTEXT.md) · [planning.md](../planning.md)
 
 ## Sources
 

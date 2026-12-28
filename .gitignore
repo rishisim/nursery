@@ -39,6 +39,10 @@ runs/**/stage_d/render/head_frames/
 runs/**/stage_d/render/external_frames/
 runs/**/qualification/frames/
 
+# Local agent instructions and scratch plans (kept off GitHub).
+/AGENTS.md
+/PLAN.md
+
 # Local environment and editor state.
 .env
 .env.*
