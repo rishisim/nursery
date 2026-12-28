@@ -29,7 +29,7 @@ signals to gaze helped more on tasks involving actions. On held-out simulated
 clips with the BabyView encoder, **action–object matching rose from 42.0% with
 video to 51.6% with gaze and 63.6% with gaze and body signals**.
 [Simulation results](docs/unified/step_u5_babyview_backbone.md) ·
-[Photo results and uncertainty](docs/unified/step_u6_developmental_comparison.md)
+[Active design & planning](docs/planning.md) *(historical U6 notes preserved on `research/unified-architecture` `e0081c2d`)*
 
 ## How Nursery works
 
@@ -68,7 +68,7 @@ three-seed follow-up using the same photo naming task.
 The close-up alone matched the full gaze result closely on both encoders.
 The small differences between those two conditions do not establish an
 advantage for removing spatial attention.
-[All 18 additional runs and controls](docs/unified/step_u6_developmental_comparison.md)
+[Active controls & causal design](docs/planning.md) *(historical U6 gaze-ablation runs preserved on `research/unified-architecture` `e0081c2d`)*
 
 ## Learning from less experience
 
@@ -92,7 +92,7 @@ Wordbank. Neither visual encoder showed a reliable relationship after
 controlling for word frequency. The shared vocabulary was small, limiting our
 ability to detect modest correlations. Whether the gains persist with more
 independent experience also remains open.
-[Wordbank analysis](docs/unified/step_u6_developmental_comparison.md)
+[Active roadmap & developmental benchmarks](docs/planning.md) *(historical U6 Wordbank scripts preserved on `research/unified-architecture` `e0081c2d`)*
 
 ## Experiments
 
@@ -103,9 +103,9 @@ independent experience also remains open.
 | [U3 · Baselines](docs/unified/step_u3_fair_baselines.md) | How do matched video-language architectures compare? |
 | [U4 · Generation](docs/unified/step_u4_generative_and_grammar.md) | How does sensory input affect grammar and fluency? |
 | [U5 · BabyView](docs/unified/step_u5_babyview_backbone.md) | Do the gains hold with an encoder pretrained on infant video? |
-| [U6 · Transfer](docs/unified/step_u6_developmental_comparison.md) | What transfers to photographs and developmental benchmarks? |
+| **U6 · Transfer** *(archived)* | Historical photo & Wordbank transfer audit (preserved on `research/unified-architecture` `e0081c2d`; active design & planning in [docs/design.md](docs/design.md) and [docs/planning.md](docs/planning.md)) |
 
-Development continues on [research/unified-architecture](https://github.com/rishisim/nursery/tree/research/unified-architecture).
+Active motivation, locked architecture, and operational experimental planning now live in [docs/motivation.md](docs/motivation.md), [docs/design.md](docs/design.md), and [docs/planning.md](docs/planning.md) (Phase 2 `U1–U6` history remains preserved on [research/unified-architecture](https://github.com/rishisim/nursery/tree/research/unified-architecture) `e0081c2d`).
 The public repository contains code and aggregate findings. Reproducing the
 BabyView experiments requires separate access to gated weights. The commands
 below run tests in the project's local environments.
@@ -114,9 +114,13 @@ below run tests in the project's local environments.
 <summary>Repository map</summary>
 
 ```text
-PLAN.md                         Phase 2 roadmap (U1–U6) and locked rules
+PLAN.md                         Phase 2 roadmap (U1–U5 + archived U6 pointer)
 AGENTS.md                       Repository hygiene and BabyView/Databrary rules
 docs/
+  motivation.md                 First-principles Q1–Q5 motivation chain
+  design.md                     Positioning, literature gap & locked predictive architecture
+  planning.md                   Operational plan, Regime A/B, controls, Juno/DMSP & code audit
+  figures/                      Reproducible planning figures (scripts/plot_planning_figures.py)
   unified/
     CONTEXT.md                  Phase 2 master context and architecture brief
     step_u1_unified_learner.md  U1: Embodied Baby-CoCa + per-word pooling
@@ -124,7 +128,6 @@ docs/
     step_u3_fair_baselines.md   U3: CLIP-Global & BabyLLaVA-Nursery baselines
     step_u4_generative_and_grammar.md   U4: Grammar, fluency & visual shaping
     step_u5_babyview_backbone.md        U5: mcxfrank/babyview-dino-vitb16 eye
-    step_u6_developmental_comparison.md U6: Wordbank AoA & DevBench transfer
   results/noun_action_acquisition_curves/  Phase 1 Step 9 curves, data & plot script
   learner.md                    Phase 1 learner & feature-store reference
   speech_coupling.md            Speech-generation evidence and assumptions
