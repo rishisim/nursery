@@ -122,6 +122,26 @@ def _safe_float(val: Tensor | float) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _is_resumable_checkpoint_dir(ckpt_dir: Path) -> bool:
+    return (
+        ckpt_dir.is_dir()
+        and (ckpt_dir / "model.safetensors").is_file()
+        and (ckpt_dir / "trainer_state.pt").is_file()
+        and (ckpt_dir / "meta.json").is_file()
+    )
+
+
+def find_latest_resumable_checkpoint(out_dir: Path) -> Path | None:
+    """Return the newest complete ``checkpoints/step_*`` directory with optimizer state, or ``None``."""
+    ckpt_root = Path(out_dir) / "checkpoints"
+    if not ckpt_root.is_dir():
+        return None
+    for cand in sorted(ckpt_root.glob("step_*"), reverse=True):
+        if _is_resumable_checkpoint_dir(cand):
+            return cand
+    return None
+
+
 class Trainer:
     """Canonical Stage 1 / Stage 2 trainer for ``EmbodiedWorldLearner``."""
 
@@ -386,12 +406,26 @@ class Trainer:
         tmp_meta = ckpt_dir / "meta.json.partial"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp_meta, ckpt_dir / "meta.json")
+
+        keep_opt = self.config.train.keep_optimizer_states
+        if tag is None and keep_opt > 0:
+            ckpt_root = Path(out_dir) / "checkpoints"
+            resumable = [d for d in sorted(ckpt_root.glob("step_*")) if _is_resumable_checkpoint_dir(d)]
+            for old_dir in resumable[:-keep_opt]:
+                (old_dir / "trainer_state.pt").unlink(missing_ok=True)
+
         barrier()
         return ckpt_dir
 
     def load_checkpoint(self, ckpt_dir: Path) -> int:
         """Restore model weights, Norton state, optimizer state, and global step."""
         ckpt_dir = Path(ckpt_dir)
+        state_path = ckpt_dir / "trainer_state.pt"
+        if not state_path.is_file():
+            raise FileNotFoundError(
+                f"Optimizer state missing at {state_path}; milestone checkpoints prune trainer_state.pt "
+                "when keep_optimizer_states > 0. Resume from the latest resumable step_* checkpoint."
+            )
         model_sd = load_safetensors(str(ckpt_dir / "model.safetensors"), device="cpu")
         if self.raw_model.language is not None and "language.tok_emb.weight" in model_sd:
             model_sd["language.lm_head.weight"] = model_sd["language.tok_emb.weight"]
@@ -399,7 +433,7 @@ class Trainer:
         if self.raw_model.language is not None:
             self.raw_model.language.lm_head.weight = self.raw_model.language.tok_emb.weight
 
-        state = torch.load(ckpt_dir / "trainer_state.pt", map_location="cpu", weights_only=True)
+        state = torch.load(state_path, map_location="cpu", weights_only=True)
         self.step = int(state["step"])
         self.optimizer.load_state_dict(state["optimizer"])
         if self.norton is not None and "norton" in state:

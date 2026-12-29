@@ -216,7 +216,8 @@ class TrainConfig:
     target_stretches_per_step: int = 32
     micro_stretches_per_gpu: int = 4
     log_every: int = 20
-    checkpoint_every: int = 1000
+    checkpoint_every: int = 2000
+    keep_optimizer_states: int = 1
     out_dir: str = "outputs/runs/regime_a_stage1"
 
 
@@ -257,6 +258,10 @@ class ExperimentConfig:
             raise ValueError("inverse_weight > 0 requires model.use_inverse_head=True")
         if self.optim.precision not in ("bf16", "fp32"):
             raise ValueError(f"Unsupported precision={self.optim.precision!r}; use 'bf16' or 'fp32'")
+        if self.train.checkpoint_every <= 0:
+            raise ValueError(f"checkpoint_every must be > 0, got {self.train.checkpoint_every}")
+        if self.train.keep_optimizer_states < 0:
+            raise ValueError(f"keep_optimizer_states must be >= 0, got {self.train.keep_optimizer_states}")
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:

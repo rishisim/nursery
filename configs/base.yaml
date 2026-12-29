@@ -95,5 +95,6 @@ train:
   target_stretches_per_step: 32
   micro_stretches_per_gpu: 4
   log_every: 20
-  checkpoint_every: 1000
+  checkpoint_every: 2000
+  keep_optimizer_states: 1
   out_dir: "outputs/runs/regime_a_stage1"

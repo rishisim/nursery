@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from nursery.training.distributed import (
     is_distributed,
     is_main_process,
 )
-from nursery.training.trainer import Trainer
+from nursery.training.trainer import Trainer, find_latest_resumable_checkpoint
 
 
 def _worker_init(_worker_id: int) -> None:
@@ -76,14 +77,42 @@ def _infinite_batches(
     loader: DataLoader[Any],
     dataset: BabyViewStretchDataset,
     sampler: DistributedSampler[Any] | None,
+    *,
+    start_epoch: int = 0,
 ) -> Iterator[dict[str, Any]]:
-    epoch = 0
+    epoch = max(0, int(start_epoch))
     while True:
         dataset.set_epoch(epoch)
         if sampler is not None:
             sampler.set_epoch(epoch)
         yield from loader
         epoch += 1
+
+
+def _trim_metrics_after_step(metrics_path: Path, max_step: int) -> None:
+    """Keep only JSONL metric lines with ``step <= max_step`` after a checkpoint resume."""
+    if not metrics_path.is_file():
+        return
+    kept: list[str] = []
+    modified = False
+    for raw_line in metrics_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            modified = True
+            continue
+        step_val = rec.get("step")
+        if isinstance(step_val, int) and step_val <= max_step:
+            kept.append(stripped)
+        else:
+            modified = True
+    if modified:
+        tmp_path = metrics_path.with_suffix(".jsonl.partial")
+        tmp_path.write_text(("".join(f"{line}\n" for line in kept)), encoding="utf-8")
+        os.replace(tmp_path, metrics_path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -98,9 +127,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--micro-stretches", type=int, default=None)
+    parser.add_argument("--checkpoint-every", type=int, default=None)
+    parser.add_argument("--keep-optimizer-states", type=int, default=None)
     parser.add_argument("--precision", type=str, default=None, choices=("bf16", "fp32"))
     parser.add_argument("--grad-checkpointing", action="store_true")
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument(
+        "--auto-resume",
+        action="store_true",
+        help="Automatically resume from the newest resumable checkpoints/step_* in out_dir if present.",
+    )
     args = parser.parse_args(argv)
 
     overrides: dict[str, Any] = {"data": {}, "model": {}, "optim": {}, "train": {}}
@@ -118,6 +154,10 @@ def main(argv: list[str] | None = None) -> int:
         overrides["optim"]["max_steps"] = args.max_steps
     if args.micro_stretches is not None:
         overrides["train"]["micro_stretches_per_gpu"] = args.micro_stretches
+    if args.checkpoint_every is not None:
+        overrides["train"]["checkpoint_every"] = args.checkpoint_every
+    if args.keep_optimizer_states is not None:
+        overrides["train"]["keep_optimizer_states"] = args.keep_optimizer_states
     if args.precision is not None:
         overrides["optim"]["precision"] = args.precision
     if args.grad_checkpointing:
@@ -183,19 +223,31 @@ def main(argv: list[str] | None = None) -> int:
                 f"micro_stretches={cfg.train.micro_stretches_per_gpu}, world_size={world_size})."
             )
 
-        trainer = Trainer(cfg, local_rank=local_rank)
-        if args.resume is not None:
-            trainer.load_checkpoint(args.resume)
-
         out_dir = Path(cfg.train.out_dir)
+        resume_ckpt: Path | None = args.resume
+        if resume_ckpt is None and args.auto_resume:
+            resume_ckpt = find_latest_resumable_checkpoint(out_dir)
+
+        trainer = Trainer(cfg, local_rank=local_rank)
+        if resume_ckpt is not None:
+            resumed_step = trainer.load_checkpoint(resume_ckpt)
+            if is_main_process():
+                print(
+                    json.dumps({"event": "resumed_checkpoint", "path": str(resume_ckpt), "step": resumed_step}),
+                    flush=True,
+                )
+
         metrics_path = out_dir / "metrics.jsonl"
         if is_main_process():
             out_dir.mkdir(parents=True, exist_ok=True)
+            if trainer.step > 0:
+                _trim_metrics_after_step(metrics_path, trainer.step)
             (out_dir / "resolved_config.json").write_text(
                 json.dumps(cfg.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
 
-        batch_iter = _infinite_batches(loader, dataset, sampler)
+        start_epoch = (trainer.step * trainer.grad_accum) // max(1, len(loader))
+        batch_iter = _infinite_batches(loader, dataset, sampler, start_epoch=start_epoch)
         while trainer.step < cfg.optim.max_steps:
             stats = trainer.train_step(batch_iter)
             if is_main_process() and (

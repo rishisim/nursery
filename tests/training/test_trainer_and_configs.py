@@ -27,6 +27,8 @@ def test_all_canonical_yaml_configs_load_and_validate():
     assert base.loss.sadl_output_weight == 0.015
     assert base.loss.sadl_bridge_weight == 0.01
     assert base.loss.norton_use_dustbin is True
+    assert base.train.checkpoint_every == 2000
+    assert base.train.keep_optimizer_states == 1
 
     s1 = load_experiment_config(REPO / "configs" / "stage1_world_carving.yaml")
     assert s1.train.stage == "world_carving"
@@ -60,6 +62,16 @@ def test_all_canonical_yaml_configs_load_and_validate():
         load_experiment_config(
             REPO / "configs" / "stage1_world_carving.yaml",
             overrides={"loss": {"pixel_anchor_weight": 0.1}},
+        )
+    with pytest.raises(ValueError):
+        load_experiment_config(
+            REPO / "configs" / "stage1_world_carving.yaml",
+            overrides={"train": {"checkpoint_every": 0}},
+        )
+    with pytest.raises(ValueError):
+        load_experiment_config(
+            REPO / "configs" / "stage1_world_carving.yaml",
+            overrides={"train": {"keep_optimizer_states": -1}},
         )
 
 
@@ -354,3 +366,179 @@ def test_loss_config_norton_max_lookback_none_and_trainer_sadl_sigreg_and_bf16()
         assert stats["loss_sadl"] is not None and stats["loss_sigreg"] is not None
         if cfg.train.stage == "developmental_joint":
             assert stats["loss_lm"] is not None and stats["loss_norton"] is not None
+
+
+def test_checkpoint_optimizer_pruning_latest_finder_and_auto_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import json
+
+    import numpy as np
+    import yaml
+
+    torch = pytest.importorskip("torch")
+    from nursery.training.trainer import Trainer, find_latest_resumable_checkpoint
+    from scripts.train import _trim_metrics_after_step
+    from scripts.train import main as train_main
+
+    tiny_overrides: dict[str, Any] = {
+        "data": {"height": 48, "width": 32, "clips_per_stretch": 2, "frames_per_clip": 3, "num_workers": 0},
+        "model": {
+            "vision_dim": 64,
+            "vision_depth": 2,
+            "vision_heads": 4,
+            "proj_dim": 64,
+            "align_dim": 32,
+            "pred_dim": 48,
+            "pred_depth": 2,
+            "pred_heads": 4,
+            "action_conv_dim": 32,
+            "action_tokens": 4,
+        },
+        "loss": {"sigreg_num_slices": 32},
+        "optim": {"precision": "fp32", "warmup_steps": 2, "max_steps": 6},
+        "train": {
+            "target_stretches_per_step": 2,
+            "micro_stretches_per_gpu": 2,
+            "keep_optimizer_states": 1,
+        },
+    }
+
+    run_dir = tmp_path / "prune_run"
+    assert find_latest_resumable_checkpoint(run_dir) is None
+
+    cfg = load_experiment_config(REPO / "configs" / "stage1_world_carving.yaml", overrides=tiny_overrides)
+    tr = Trainer(cfg, device=torch.device("cpu"))
+    stream = _synthetic_batch_stream()
+
+    tr.train_step(stream)
+    ckpt1 = tr.save_checkpoint(run_dir)
+    tagged = tr.save_checkpoint(run_dir, tag="anchor")
+    assert find_latest_resumable_checkpoint(run_dir) == ckpt1
+
+    tr.train_step(stream)
+    ckpt2 = tr.save_checkpoint(run_dir)
+    tr.train_step(stream)
+    ckpt3 = tr.save_checkpoint(run_dir)
+
+    # Milestone weights + meta survive everywhere; optimizer state survives only on latest step_* and custom tags.
+    for old_ckpt in (ckpt1, ckpt2):
+        assert (old_ckpt / "model.safetensors").is_file()
+        assert (old_ckpt / "meta.json").is_file()
+        assert not (old_ckpt / "trainer_state.pt").exists()
+    assert (ckpt3 / "model.safetensors").is_file()
+    assert (ckpt3 / "trainer_state.pt").is_file()
+    assert (tagged / "trainer_state.pt").is_file()
+
+    # Partial/incomplete newer checkpoint directory is ignored by find_latest_resumable_checkpoint.
+    partial_dir = run_dir / "checkpoints" / "step_0000004"
+    partial_dir.mkdir(parents=True)
+    (partial_dir / "model.safetensors.partial").write_bytes(b"incomplete")
+    assert find_latest_resumable_checkpoint(run_dir) == ckpt3
+
+    # Attempting to resume training from a pruned milestone checkpoint fails explicitly.
+    tr_check = Trainer(cfg, device=torch.device("cpu"))
+    with pytest.raises(FileNotFoundError, match="Optimizer state missing"):
+        tr_check.load_checkpoint(ckpt1)
+    assert tr_check.load_checkpoint(ckpt3) == 3
+
+    # keep_optimizer_states=0 disables pruning completely.
+    keep_all_dir = tmp_path / "keep_all"
+    cfg_all = load_experiment_config(
+        REPO / "configs" / "stage1_world_carving.yaml",
+        overrides={**tiny_overrides, "train": {**tiny_overrides["train"], "keep_optimizer_states": 0}},
+    )
+    tr_all = Trainer(cfg_all, device=torch.device("cpu"))
+    tr_all.train_step(stream)
+    c_a1 = tr_all.save_checkpoint(keep_all_dir)
+    tr_all.train_step(stream)
+    c_a2 = tr_all.save_checkpoint(keep_all_dir)
+    assert (c_a1 / "trainer_state.pt").is_file() and (c_a2 / "trainer_state.pt").is_file()
+
+    # _trim_metrics_after_step handles missing files, trailing steps, and truncated JSON lines.
+    missing_metrics = tmp_path / "nonexistent_metrics.jsonl"
+    _trim_metrics_after_step(missing_metrics, 2)
+    assert not missing_metrics.exists()
+
+    # End-to-end scripts/train.py --auto-resume with interrupted post-checkpoint metrics.
+    staging = tmp_path / "staging"
+    (staging / "manifests").mkdir(parents=True)
+    (staging / "videos_compact").mkdir(parents=True)
+    (staging / "caches" / "imu_200hz").mkdir(parents=True)
+    (staging / "caches" / "tiers" / "10pct").mkdir(parents=True)
+
+    for idx in range(2):
+        uvid = f"vid_{idx}"
+        (staging / "videos_compact" / f"{uvid}.mp4").write_bytes(b"stub")
+        np.save(staging / "caches" / "imu_200hz" / f"{uvid}.npy", np.zeros((24000, 9), dtype=np.float32))
+
+    manifest = {
+        "recordings": [
+            {"unique_video_id": "vid_0", "split": "train", "prefix_tier": "10%", "duration_sec": 120.0},
+            {"unique_video_id": "vid_1", "split": "train", "prefix_tier": "10%", "duration_sec": 120.0},
+        ]
+    }
+    (staging / "manifests" / "babyview_nested_prefix_manifest.private.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "nursery.data.stretch_dataset.decode_video_timestamps",
+        lambda _p, ts, *, height=48, width=32: np.zeros((len(ts), 3, height, width), dtype=np.float32),
+    )
+
+    cfg_yaml = tmp_path / "tiny_stage1.yaml"
+    cfg_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "base": str((REPO / "configs" / "stage1_world_carving.yaml").resolve()),
+                **tiny_overrides,
+                "train": {**tiny_overrides["train"], "log_every": 1, "checkpoint_every": 2},
+            }
+        ),
+        encoding="utf-8",
+    )
+    auto_out = tmp_path / "auto_resume_out"
+
+    # Segment 1: run to step 2 and save checkpoint step_0000002.
+    rc1 = train_main(
+        [
+            "--config",
+            str(cfg_yaml),
+            "--staging-root",
+            str(staging),
+            "--control",
+            "video_only",
+            "--out-dir",
+            str(auto_out),
+            "--max-steps",
+            "2",
+            "--auto-resume",
+        ]
+    )
+    assert rc1 == 0
+    metrics_file = auto_out / "metrics.jsonl"
+    # Simulate an interrupted segment that logged step 3 + corrupt tail before node preemption.
+    with metrics_file.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"step": 3, "loss_total": 99.0}) + "\n")
+        fh.write('{"step": 4, "truncated_')
+
+    # Segment 2: requeued with --max-steps 4 --auto-resume -> resumes at step 2, trims >2, finishes at 4.
+    rc2 = train_main(
+        [
+            "--config",
+            str(cfg_yaml),
+            "--staging-root",
+            str(staging),
+            "--control",
+            "video_only",
+            "--out-dir",
+            str(auto_out),
+            "--max-steps",
+            "4",
+            "--auto-resume",
+        ]
+    )
+    assert rc2 == 0
+    logged_steps = [json.loads(line)["step"] for line in metrics_file.read_text(encoding="utf-8").splitlines()]
+    assert logged_steps == [1, 2, 3, 4]
+    assert not (auto_out / "checkpoints" / "step_0000002" / "trainer_state.pt").exists()
+    assert (auto_out / "checkpoints" / "step_0000002" / "model.safetensors").is_file()
+    assert (auto_out / "checkpoints" / "step_0000004" / "trainer_state.pt").is_file()
