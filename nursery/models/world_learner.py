@@ -76,6 +76,24 @@ class EmbodiedWorldLearner(nn.Module):
         self.tactile_encoder: nn.Module | None = tactile_encoder
         self.caption_decoder: nn.Module | None = caption_decoder
 
+    def extract_prediction_target(self, frames: Tensor) -> dict[str, Tensor]:
+        """Encode target frame ``f_K`` from ``f_K``'s pixels alone (zero past-frame attention).
+
+        Accepts ``frames`` of shape ``(N_clips, K, 3, H, W)`` (extracting ``frames[:, -1]``)
+        or single target images ``(N_clips, 3, H, W)``. Passing *only* ``f_K`` into
+        ``vision.encode_image_zero_shot`` keeps past frames ``f_1 .. f_{K-1}`` physically
+        outside the target computation graph, eliminating past-copy target shortcuts.
+        """
+        if frames.ndim == 5:
+            if frames.shape[1] < 1:
+                raise ValueError(f"Expected K >= 1 frames, got {frames.shape[1]}")
+            target_img = frames[:, -1]
+        elif frames.ndim == 4:
+            target_img = frames
+        else:
+            raise ValueError(f"Expected 4D or 5D frames, got {tuple(frames.shape)}")
+        return self.vision.encode_image_zero_shot(target_img)
+
     def forward_world_carving(
         self,
         frames: Tensor,
@@ -94,17 +112,24 @@ class EmbodiedWorldLearner(nn.Module):
         if num_frames < 2:
             raise ValueError(f"World carving requires K >= 2 frames, got {num_frames}")
 
-        # Pass 1: Dense block-causal pass (H_dense[:, :K-1] has zero future leakage).
-        dense = self.vision.encode_dense(frames)
-        h_dense = dense["h"]  # (N, K, P, D_v)
-        z_dense = dense["z"]  # (N, K, P, D_z)
-        grid_h = int(dense["grid_hw"][0].item())
-        grid_w = int(dense["grid_hw"][1].item())
+        # Pass 1a: Block-causal context pass strictly over past frames 0 .. K-2 (zero future access).
+        past = self.vision.encode_dense(frames[:, : num_frames - 1])
+        h_past = past["h"]  # (N, K-1, P, D_v)
+        z_past = past["z"]  # (N, K-1, P, D_z)
+        grid_h = int(past["grid_hw"][0].item())
+        grid_w = int(past["grid_hw"][1].item())
         num_patches = grid_h * grid_w
 
-        z_target_full = z_dense[:, num_frames - 1]
-        if self.config.detach_pred_target:
-            z_target_full = z_target_full.detach()
+        # Pass 1b: Isolated 2D target pass on future frame K-1 ONLY (zero past-frame attention).
+        target = self.extract_prediction_target(frames)
+        h_target = target["h"]  # (N, P, D_v)
+        z_target_raw = target["z"]  # (N, P, D_z)
+
+        h_dense = torch.cat([h_past, h_target.unsqueeze(1)], dim=1)  # (N, K, P, D_v)
+        z_dense = torch.cat([z_past, z_target_raw.unsqueeze(1)], dim=1)  # (N, K, P, D_z)
+        clip_embed = F.normalize(self.vision.align_proj(h_dense.mean(dim=(1, 2))).float(), dim=-1)
+
+        z_target_full = z_target_raw.detach() if self.config.detach_pred_target else z_target_raw
 
         # Coordinates for past (0..K-2) and full future frame (K-1).
         past_t, past_h, past_w = build_grid_coords(num_frames - 1, grid_h, grid_w, device=frames.device)
@@ -119,7 +144,7 @@ class EmbodiedWorldLearner(nn.Module):
 
         # Game ① (Forward): past 100% visible + Δa -> predict 100% masked f_K.
         action_tokens = self.action_encoder(action)
-        ctx_game1 = h_dense[:, : num_frames - 1].reshape(n_clips, (num_frames - 1) * num_patches, -1)
+        ctx_game1 = h_past.reshape(n_clips, (num_frames - 1) * num_patches, -1)
         pred_game1 = self.predictor(
             ctx_h=ctx_game1,
             ctx_pos_t=past_t_b,
@@ -169,7 +194,8 @@ class EmbodiedWorldLearner(nn.Module):
         out: dict[str, Tensor] = {
             "h_dense": h_dense,
             "z_dense": z_dense,
-            "clip_embed": dense["clip_embed"],
+            "z_target": z_target_raw,
+            "clip_embed": clip_embed,
             "loss_game1": loss_game1,
             "loss_game2": loss_game2,
             "z_pred_game1": pred_game1["z_pred"],

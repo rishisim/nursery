@@ -4,9 +4,10 @@ Key design invariants:
 1. ZERO IMU or action inputs anywhere in the Vision Encoder (guarantees zero
    test-time distribution shift when extra sensors are unplugged).
 2. Strict separation between:
-   - ``encode_dense(frames)``: block-causal across frames ``0 .. K-1``, yielding
-     leak-free past context ``H_dense[:, :K-1]`` (zero attention to frame K-1)
-     and dense targets ``Z_dense[:, K-1]`` for Game ① (Forward) + SIGReg + SADL.
+   - ``encode_dense(frames)``: block-causal across the frames passed to it
+     (``0 .. K-2`` for leak-free past context ``H_past`` in world carving, or
+     ``K = 1`` via ``encode_image_zero_shot`` for isolated target frame ``f_K``
+     with zero past-frame attention so ``Z_target`` can never copy past frames).
    - ``encode_masked(frames, visible_future_idx)``: physically omits the 90%
      masked patches of frame K-1 from the input sequence so the 10% visible
      patches of frame K-1 can never attend to masked tokens in Game ② (Visual Track).
@@ -139,6 +140,8 @@ class CausalVideoEncoder(nn.Module):
         if frames.ndim != 5:
             raise ValueError(f"Expected 5D frames (B, K, C, H, W), got {tuple(frames.shape)}")
         bsz, num_frames, ch, height, width = frames.shape
+        if num_frames < 1:
+            raise ValueError(f"Expected K >= 1 frames, got {num_frames}")
         ps = self.config.patch_size
         if height % ps != 0 or width % ps != 0:
             raise ValueError(f"Frame size ({height}x{width}) must be divisible by patch_size={ps}")
@@ -154,7 +157,7 @@ class CausalVideoEncoder(nn.Module):
         pos_t: Tensor,
         pos_h: Tensor,
         pos_w: Tensor,
-        attn_mask: Tensor,
+        attn_mask: Tensor | None,
     ) -> Tensor:
         rope = self.rope_3d(pos_t, pos_h, pos_w)
         x = tokens
@@ -184,7 +187,7 @@ class CausalVideoEncoder(nn.Module):
         tokens = patches.reshape(bsz, num_frames * num_patches, dim)
 
         pos_t, pos_h, pos_w = build_grid_coords(num_frames, grid_h, grid_w, device=frames.device)
-        attn_mask = build_block_causal_mask(pos_t)  # (L, L) bool
+        attn_mask = None if num_frames == 1 else build_block_causal_mask(pos_t)
 
         h_flat = self._run_blocks(tokens, pos_t, pos_h, pos_w, attn_mask)
         h = h_flat.reshape(bsz, num_frames, num_patches, dim)

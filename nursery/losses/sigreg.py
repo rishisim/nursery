@@ -6,7 +6,9 @@ Matches ``arXiv:2511.08544v3``:
 - Evaluated independently **per spatial-temporal patch slot** across the global
   batch ``N_global = B_local * world_size`` so neighboring patches on the same
   object are never forced apart.
-- Scaled by ``N_global`` (``* N * world_size``) and computed strictly in ``fp32``.
+- Scaled by the effective accumulated step batch
+  ``N_effective = B_local * world_size * batch_scale`` (where ``batch_scale = grad_accum``
+  in gradient-accumulated training) and computed strictly in ``fp32``.
 """
 
 from __future__ import annotations
@@ -43,17 +45,22 @@ class EppsPulley(nn.Module):
         self.register_buffer("phi", phi, persistent=False)
         self.register_buffer("weights", weights * phi, persistent=False)
 
-    def forward(self, x_proj: Tensor) -> Tensor:
+    def forward(self, x_proj: Tensor, *, batch_scale: float = 1.0) -> Tensor:
         """Compute Epps-Pulley statistic on ``x_proj`` of shape ``(B_local, ..., M)``.
 
-        Returns tensor of shape ``(..., M)`` scaled by ``N_global = B_local * world_size``.
+        Returns tensor of shape ``(..., M)`` scaled by
+        ``N_effective = B_local * world_size * batch_scale``.
         """
+        if batch_scale <= 0.0:
+            raise ValueError(f"batch_scale must be > 0, got {batch_scale}")
         device_type = x_proj.device.type if x_proj.device.type in ("cuda", "cpu") else "cpu"
         with torch.amp.autocast(device_type=device_type, enabled=False):
             x = x_proj.float()
             n_local = x.shape[0]
+            if n_local < 1:
+                raise ValueError(f"EppsPulley requires non-empty batch dim, got shape {tuple(x.shape)}")
             world_size = get_world_size()
-            n_global = float(n_local * world_size)
+            n_effective = float(n_local * world_size) * float(batch_scale)
 
             # (B_local, ..., M, n_points)
             angles = x.unsqueeze(-1) * self.t
@@ -62,7 +69,7 @@ class EppsPulley(nn.Module):
 
             err = (cos_mean - self.phi).pow(2) + sin_mean.pow(2)
             integral = (err * self.weights).sum(dim=-1)
-            return integral * n_global
+            return integral * n_effective
 
     def collapse_reference(self, n_global: float) -> Tensor:
         """Return exact collapsed-representation Epps-Pulley value ``D(0)``."""
@@ -103,11 +110,16 @@ class SIGRegLoss(nn.Module):
         z: Tensor,
         *,
         generator: torch.Generator | None = None,
+        batch_scale: float = 1.0,
     ) -> Tensor:
         """Compute SIGReg across batch dimension 0 independently per spatial-temporal slot.
 
         Accepts ``z`` of shape ``(B, D)``, ``(B, S, D)``, or ``(B, K, P, D)``.
+        ``batch_scale`` scales the Epps-Pulley statistic to the full accumulated
+        step batch size (e.g. ``batch_scale = grad_accum``).
         """
+        if batch_scale <= 0.0:
+            raise ValueError(f"batch_scale must be > 0, got {batch_scale}")
         device_type = z.device.type if z.device.type in ("cuda", "cpu") else "cpu"
         with torch.amp.autocast(device_type=device_type, enabled=False):
             z_f = z.float()
@@ -120,6 +132,8 @@ class SIGRegLoss(nn.Module):
                 z_slots = z_f.reshape(bsz, k_frames * num_patches, dim)
             else:
                 raise ValueError(f"Expected 2D/3D/4D z tensor, got {tuple(z_f.shape)}")
+            if z_slots.shape[0] < 1:
+                raise ValueError(f"SIGRegLoss requires non-empty batch dim, got shape {tuple(z.shape)}")
 
             _, num_slots, dim = z_slots.shape
             dirs = self._sample_unit_directions(dim, z_slots.device, generator=generator)
@@ -129,14 +143,18 @@ class SIGRegLoss(nn.Module):
             for start in range(0, num_slots, self.chunk_slots):
                 chunk = z_slots[:, start : start + self.chunk_slots, :]  # (B, C_s, D)
                 proj = torch.matmul(chunk, dirs)  # (B, C_s, M)
-                stat = self.epps_pulley(proj)  # (C_s, M)
+                stat = self.epps_pulley(proj, batch_scale=batch_scale)  # (C_s, M)
                 slot_losses.append(stat.mean(dim=-1))  # (C_s,)
 
             return torch.cat(slot_losses, dim=0).mean()
 
-    def collapse_reference(self, z: Tensor) -> Tensor:
-        """Return exact collapsed-representation SIGReg value ``D(0)`` matching ``z``'s global batch."""
+    def collapse_reference(self, z: Tensor, *, batch_scale: float = 1.0) -> Tensor:
+        """Return exact collapsed-representation SIGReg value ``D(0)`` matching ``z``'s effective batch."""
         if z.ndim not in (2, 3, 4):
             raise ValueError(f"Expected 2D/3D/4D z tensor, got {tuple(z.shape)}")
-        n_global = float(z.shape[0] * get_world_size())
-        return self.epps_pulley.collapse_reference(n_global)
+        if z.shape[0] < 1:
+            raise ValueError(f"SIGRegLoss requires non-empty batch dim, got shape {tuple(z.shape)}")
+        if batch_scale <= 0.0:
+            raise ValueError(f"batch_scale must be > 0, got {batch_scale}")
+        n_effective = float(z.shape[0] * get_world_size()) * float(batch_scale)
+        return self.epps_pulley.collapse_reference(n_effective)

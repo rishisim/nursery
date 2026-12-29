@@ -783,3 +783,70 @@ def test_pre_checkpoint_requeue_mid_epoch_sampler_parity_and_private_perms(
     resumed_sd = load_safetensors(str(resumed_out / "checkpoints" / "step_0000005" / "model.safetensors"))
     for k, v in full_sd.items():
         assert torch.allclose(v, resumed_sd[k], atol=1e-6), f"Mismatch after mid-epoch resume in {k}"
+
+
+def test_trainer_grad_accum_sigreg_scaling_and_counterfactual_telemetry():
+    torch = pytest.importorskip("torch")
+    from nursery.training.trainer import Trainer
+
+    base_overrides: dict[str, Any] = {
+        "data": {"height": 32, "width": 32, "clips_per_stretch": 2, "frames_per_clip": 3},
+        "model": {
+            "vision_dim": 64,
+            "vision_depth": 2,
+            "vision_heads": 4,
+            "proj_dim": 64,
+            "align_dim": 32,
+            "pred_dim": 48,
+            "pred_depth": 2,
+            "pred_heads": 4,
+            "action_conv_dim": 32,
+            "action_tokens": 4,
+        },
+        "loss": {"sigreg_num_slices": 32},
+        "optim": {"precision": "fp32", "warmup_steps": 2, "max_steps": 4},
+    }
+
+    cfg_g1 = load_experiment_config(
+        REPO / "configs" / "stage1_world_carving.yaml",
+        overrides={**base_overrides, "train": {"target_stretches_per_step": 2, "micro_stretches_per_gpu": 2}},
+    )
+    cfg_g8 = load_experiment_config(
+        REPO / "configs" / "stage1_world_carving.yaml",
+        overrides={**base_overrides, "train": {"target_stretches_per_step": 16, "micro_stretches_per_gpu": 2}},
+    )
+    tr_g1 = Trainer(cfg_g1, device=torch.device("cpu"))
+    tr_g8 = Trainer(cfg_g8, device=torch.device("cpu"))
+    tr_g8.raw_model.load_state_dict(tr_g1.raw_model.state_dict())
+    assert tr_g1.grad_accum == 1
+    assert tr_g8.grad_accum == 8
+
+    batch = next(_synthetic_batch_stream(bsz=2, m_clips=2, k_frames=3, height=32, width=32))
+    torch.manual_seed(77)
+    _, m_g1 = tr_g1.compute_microbatch_loss(batch, step=0)
+    torch.manual_seed(77)
+    _, m_g8 = tr_g8.compute_microbatch_loss(batch, step=0)
+
+    assert m_g1["loss_sigreg"] is not None and m_g8["loss_sigreg"] is not None
+    assert m_g8["loss_sigreg"] == pytest.approx(8.0 * m_g1["loss_sigreg"], rel=1e-5)
+
+    summary = tr_g8.train_step(_synthetic_batch_stream(bsz=2, m_clips=2, k_frames=3, height=32, width=32))
+    assert "target_swap_cos" in summary and -1.0 <= summary["target_swap_cos"] <= 1.0
+    assert "target_black_cos" in summary and -1.0 <= summary["target_black_cos"] <= 1.0
+    assert "target_z_std" in summary and summary["target_z_std"] > 0.0
+    assert summary["target_swap_cos"] < 0.90
+
+    # Single-clip batch edge case (bsz=1, m_clips=1) must not crash or emit NaNs.
+    cfg_single = load_experiment_config(
+        REPO / "configs" / "stage1_world_carving.yaml",
+        overrides={
+            **base_overrides,
+            "data": {**base_overrides["data"], "clips_per_stretch": 1},
+            "train": {"target_stretches_per_step": 1, "micro_stretches_per_gpu": 1},
+        },
+    )
+    tr_single = Trainer(cfg_single, device=torch.device("cpu"))
+    s_single = tr_single.train_step(_synthetic_batch_stream(bsz=1, m_clips=1, k_frames=2, height=32, width=32))
+    assert s_single["target_z_std"] == 0.0
+    assert -1.0 <= s_single["target_swap_cos"] <= 1.0
+    assert -1.0 <= s_single["target_black_cos"] <= 1.0

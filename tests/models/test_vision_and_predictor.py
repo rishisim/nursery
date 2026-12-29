@@ -251,3 +251,115 @@ def test_world_predictor_temporal_only_action_rope_span_and_type_embeds():
             target_pos_h=empty_t,
             target_pos_w=empty_t,
         )
+
+
+def test_world_carving_target_frame_is_strictly_isolated_from_past_frames():
+    torch.manual_seed(19)
+    cfg = WorldLearnerConfig(
+        vision=_small_vision_cfg(),
+        action=ActionEncoderConfig(in_channels=9, pred_dim=48, conv_hidden_dim=32, num_tokens=6),
+        predictor=PredictorConfig(vision_dim=64, proj_dim=64, pred_dim=48, depth=2, num_heads=4),
+        detach_pred_target=False,
+    )
+    learner = EmbodiedWorldLearner(cfg).eval()
+
+    for k_frames in (2, 6):
+        frames_a = torch.randn(3, k_frames, 3, 64, 48)
+        frames_b = frames_a.clone()
+        # Massively perturb ALL past frames 0 .. K-2 while keeping target frame K-1 fixed!
+        frames_b[:, :-1] = frames_b[:, :-1] * -17.0 + 500.0
+        action = torch.randn(3, 9, 120)
+
+        with torch.no_grad():
+            tgt_a = learner.extract_prediction_target(frames_a)
+            tgt_b = learner.extract_prediction_target(frames_b)
+            tgt_4d = learner.extract_prediction_target(frames_a[:, -1])
+            out_a = learner.forward_world_carving(
+                frames_a, action, generator=torch.Generator().manual_seed(5)
+            )
+            out_b = learner.forward_world_carving(
+                frames_b, action, generator=torch.Generator().manual_seed(5)
+            )
+
+        # Target frame embeddings must have ZERO dependence on past frames 0 .. K-2.
+        assert torch.equal(tgt_a["h"], tgt_b["h"])
+        assert torch.equal(tgt_a["z"], tgt_b["z"])
+        assert torch.equal(tgt_a["z"], tgt_4d["z"])
+        assert torch.equal(out_a["z_target"], out_b["z_target"])
+        assert torch.equal(out_a["z_dense"][:, -1], out_b["z_dense"][:, -1])
+        assert torch.equal(out_a["h_dense"][:, -1], out_b["h_dense"][:, -1])
+
+    # Exact autograd check: dz_target / d(frames[:, :-1]) == 0 everywhere, dz_target / d(frames[:, -1]) != 0.
+    learner.train()
+    frames_g = torch.randn(2, 4, 3, 64, 48, requires_grad=True)
+    out_g = learner.forward_world_carving(frames_g, torch.randn(2, 9, 120))
+    out_g["z_target"].pow(2).sum().backward()
+    assert frames_g.grad is not None
+    assert float(frames_g.grad[:, :-1].abs().max().item()) == 0.0
+    assert float(frames_g.grad[:, -1].abs().sum().item()) > 0.0
+
+    # Boundary validation on empty frame dimension or invalid ndim.
+    with pytest.raises(ValueError, match="K >= 1"):
+        learner.vision.encode_dense(torch.empty(2, 0, 3, 64, 48))
+    with pytest.raises(ValueError, match="K >= 1"):
+        learner.extract_prediction_target(torch.empty(2, 0, 3, 64, 48))
+    with pytest.raises(ValueError, match="4D or 5D"):
+        learner.extract_prediction_target(torch.empty(2, 64, 48))
+
+
+def test_multi_step_training_cannot_exploit_past_copy_shortcut():
+    import torch.nn.functional as F
+
+    from nursery.losses.sadl import SADLLoss
+    from nursery.losses.sigreg import SIGRegLoss
+
+    torch.manual_seed(23)
+    cfg = WorldLearnerConfig(
+        vision=_small_vision_cfg(),
+        action=ActionEncoderConfig(in_channels=9, pred_dim=48, conv_hidden_dim=32, num_tokens=4),
+        predictor=PredictorConfig(vision_dim=64, proj_dim=64, pred_dim=48, depth=2, num_heads=4),
+        detach_pred_target=False,
+    )
+    learner = EmbodiedWorldLearner(cfg)
+    sigreg = SIGRegLoss(num_slices=64, chunk_slots=16)
+    sadl = SADLLoss()
+    opt = torch.optim.AdamW(learner.parameters(), lr=3e-3, weight_decay=0.01)
+
+    for step_idx in range(25):
+        g = torch.Generator().manual_seed(1000 + step_idx)
+        # Adversarial setup: past frames repeat a crisp clip-specific room pattern,
+        # while target frame K-1 is drawn independently so only a past-copy leak or
+        # constant collapse could yield cos(Z_K_orig, Z_K_swapped) -> 1.0.
+        # B=8 with batch_scale=32.0 matches canonical N_effective = 256 clips/step.
+        past_room = torch.randn(8, 1, 3, 32, 32, generator=g).expand(8, 3, 3, 32, 32).clone()
+        future_room = torch.randn(8, 1, 3, 32, 32, generator=g)
+        frames = torch.cat([past_room, future_room], dim=1)
+        action = torch.randn(8, 9, 80, generator=g)
+
+        opt.zero_grad(set_to_none=True)
+        out = learner.forward_world_carving(frames, action, generator=g)
+        l_sig = sigreg(out["z_dense"], batch_scale=32.0, generator=g)
+        l_sadl = sadl(
+            out["h_dense"],
+            out["z_dense"],
+            output_loss=l_sig,
+            collapse_ref=sigreg.collapse_reference(out["z_dense"], batch_scale=32.0),
+            generator=g,
+        )["loss"]
+        total = out["loss_game1"] + out["loss_game2"] + 0.05 * l_sig + l_sadl
+        total.backward()
+        opt.step()
+
+    learner.eval()
+    with torch.no_grad():
+        g_eval = torch.Generator().manual_seed(9999)
+        eval_frames = torch.randn(16, 4, 3, 32, 32, generator=g_eval)
+        swapped_frames = eval_frames.clone()
+        swapped_frames[:, -1] = torch.roll(eval_frames[:, -1], shifts=1, dims=0)
+        z_orig = learner.extract_prediction_target(eval_frames)["z"].float()
+        z_swap = learner.extract_prediction_target(swapped_frames)["z"].float()
+        swap_cos = float(F.cosine_similarity(z_orig, z_swap, dim=-1).mean().item())
+        z_std = float(z_orig.std(dim=0, unbiased=False).mean().item())
+
+    assert abs(swap_cos) < 0.25, f"Expected low swapped-room cosine sensitivity, got {swap_cos}"
+    assert z_std > 0.45, f"Expected non-collapsed target latent std, got {z_std}"

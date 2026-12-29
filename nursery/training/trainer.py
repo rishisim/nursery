@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file as load_safetensors
 from safetensors.torch import save_file as save_safetensors
 from torch import Tensor, nn
@@ -252,12 +253,13 @@ class Trainer:
 
         loss_g1 = out["loss_game1"].float()
         loss_g2 = out["loss_game2"].float()
-        loss_sigreg = self.sigreg(out["z_dense"])
+        sigreg_scale = float(self.grad_accum)
+        loss_sigreg = self.sigreg(out["z_dense"], batch_scale=sigreg_scale)
         sadl_out = self.sadl(
             out["h_dense"],
             out["z_dense"],
             output_loss=loss_sigreg,
-            collapse_ref=self.sigreg.collapse_reference(out["z_dense"]),
+            collapse_ref=self.sigreg.collapse_reference(out["z_dense"], batch_scale=sigreg_scale),
         )
         loss_sadl = sadl_out["loss"]
 
@@ -266,6 +268,13 @@ class Trainer:
             + lc.game2_weight * loss_g2
             + lc.sigreg_weight * loss_sigreg
             + loss_sadl
+        )
+
+        z_tgt = out["z_target"].detach().float()
+        target_z_std = (
+            z_tgt.std(dim=0, unbiased=False).mean()
+            if z_tgt.shape[0] >= 2
+            else torch.zeros((), device=z_tgt.device, dtype=torch.float32)
         )
 
         metrics: dict[str, float | None] = {
@@ -277,6 +286,7 @@ class Trainer:
             "sadl_bridge_penalty": _safe_float(sadl_out["bridge_penalty"]),
             "sadl_supply_h": _safe_float(sadl_out["supply_h"]),
             "sadl_n_samples": _safe_float(sadl_out["n_samples"]),
+            "target_z_std": _safe_float(target_z_std),
         }
 
         if "loss_pixel_anchor" in out:
@@ -333,6 +343,56 @@ class Trainer:
         metrics["loss_total"] = _safe_float(total)
         return total, metrics
 
+    def _measure_target_pixel_sensitivity(self, frames: Tensor) -> dict[str, float | None]:
+        """Run RNG-free counterfactual Frame-K swap & pitch-black diagnostic probes.
+
+        Holds past frames ``0 .. K-2`` bit-identically fixed while:
+        1. Swapping target frame ``K-1`` across distinct stretches/rooms in the batch
+           (``target_swap_cos`` = ``cos(Z_K_orig, Z_K_swapped_room)``).
+        2. Turning target frame ``K-1`` pitch black (``-1.0`` in ``[-1, 1]`` RGB scale,
+           ``target_black_cos`` = ``cos(Z_K_orig, Z_K_black)``).
+
+        Healthy pixel-sensitive representations stay near ``0.0`` on swapped rooms;
+        either a past-frame copy shortcut or constant-offset collapse drives ``cos -> 1.0``.
+        """
+        bsz, m_clips, k_frames, ch, height, width = frames.shape
+        if bsz >= 2:
+            # Prefer 1 clip per stretch so swapped Frame K comes from a different recording/room.
+            probe = frames[:, 0]
+        else:
+            probe = frames.reshape(bsz * m_clips, k_frames, ch, height, width)[:8]
+
+        swapped = probe.clone()
+        if probe.shape[0] >= 2:
+            swapped[:, -1] = torch.roll(probe[:, -1], shifts=1, dims=0)
+        else:
+            swapped[:, -1] = -probe[:, -1]
+
+        black = probe.clone()
+        black[:, -1] = -1.0
+
+        autocast_dtype = torch.bfloat16 if self.use_bf16 else torch.float32
+        device_type = self.device.type if self.device.type in ("cuda", "cpu") else "cpu"
+        was_training = self.raw_model.vision.training
+        self.raw_model.vision.eval()
+        try:
+            with (
+                torch.no_grad(),
+                torch.amp.autocast(device_type=device_type, dtype=autocast_dtype, enabled=self.use_bf16),
+            ):
+                z_orig = self.raw_model.extract_prediction_target(probe)["z"].float()
+                z_swap = self.raw_model.extract_prediction_target(swapped)["z"].float()
+                z_blk = self.raw_model.extract_prediction_target(black)["z"].float()
+        finally:
+            self.raw_model.vision.train(was_training)
+
+        swap_cos = F.cosine_similarity(z_orig, z_swap, dim=-1, eps=1e-8).mean()
+        black_cos = F.cosine_similarity(z_orig, z_blk, dim=-1, eps=1e-8).mean()
+        return {
+            "target_swap_cos": _safe_float(swap_cos),
+            "target_black_cos": _safe_float(black_cos),
+        }
+
     def train_step(self, microbatch_iter: Iterator[dict[str, Any]]) -> dict[str, Any]:
         """Execute one full optimizer step across ``grad_accum`` microbatches."""
         self.model.train()
@@ -353,9 +413,11 @@ class Trainer:
         self.optimizer.zero_grad(set_to_none=True)
         accum_metrics: dict[str, list[float]] = {}
         total_clips = 0
+        last_frames: Tensor | None = None
 
         for micro_idx in range(self.grad_accum):
             batch = _move_batch(next(microbatch_iter), self.device)
+            last_frames = batch["frames"]
             bsz, m_clips = int(batch["frames"].shape[0]), int(batch["frames"].shape[1])
             total_clips += bsz * m_clips * get_world_size()
 
@@ -381,6 +443,10 @@ class Trainer:
         self.optimizer.step()
         self.step += 1
 
+        probe_metrics = (
+            self._measure_target_pixel_sensitivity(last_frames) if last_frames is not None else {}
+        )
+
         summary: dict[str, Any] = {
             "step": self.step,
             "lr": lr,
@@ -390,6 +456,9 @@ class Trainer:
         }
         for k, vals in accum_metrics.items():
             summary[k] = round(sum(vals) / float(len(vals)), 6)
+        for k, v in probe_metrics.items():
+            if v is not None:
+                summary[k] = round(v, 6)
         return summary
 
     def save_checkpoint(self, out_dir: Path, tag: str | None = None) -> Path:

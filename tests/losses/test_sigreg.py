@@ -55,3 +55,29 @@ def test_sigreg_4d_input_and_bf16_hard_fp32_cast():
     assert torch.isfinite(loss)
     loss.backward()
     assert z.grad is not None and torch.isfinite(z.grad).all()
+
+
+def test_sigreg_batch_scale_matches_accumulated_effective_batch_and_validates_inputs():
+    loss_fn = SIGRegLoss(num_slices=128, t_max=3.0, n_points=17, chunk_slots=8)
+    z = torch.randn(16, 3, 24, requires_grad=True)
+
+    l_base = loss_fn(z, generator=torch.Generator().manual_seed(99), batch_scale=1.0)
+    l_accum = loss_fn(z, generator=torch.Generator().manual_seed(99), batch_scale=8.0)
+    ref_base = loss_fn.collapse_reference(z, batch_scale=1.0)
+    ref_accum = loss_fn.collapse_reference(z, batch_scale=8.0)
+
+    assert torch.allclose(l_accum, 8.0 * l_base, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(ref_accum, 8.0 * ref_base, rtol=1e-6, atol=1e-6)
+    # SADL external_demand ratio loss / collapse_ref remains invariant across grad_accum scales.
+    assert torch.allclose(l_accum / ref_accum, l_base / ref_base, rtol=1e-6, atol=1e-6)
+
+    with pytest.raises(ValueError, match="batch_scale must be > 0"):
+        loss_fn(z, batch_scale=0.0)
+    with pytest.raises(ValueError, match="batch_scale must be > 0"):
+        loss_fn.collapse_reference(z, batch_scale=-2.0)
+    with pytest.raises(ValueError, match="non-empty batch"):
+        loss_fn(torch.empty(0, 3, 24))
+    with pytest.raises(ValueError, match="non-empty batch"):
+        loss_fn.collapse_reference(torch.empty(0, 24))
+    with pytest.raises(ValueError, match="2D/3D/4D"):
+        loss_fn(torch.randn(16))
