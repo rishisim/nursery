@@ -412,6 +412,8 @@ def test_checkpoint_optimizer_pruning_latest_finder_and_auto_resume(tmp_path: Pa
     tr.train_step(stream)
     ckpt1 = tr.save_checkpoint(run_dir)
     tagged = tr.save_checkpoint(run_dir, tag="anchor")
+    # Custom tag starting with "step_" must NOT hijack numeric milestone pruning or latest finder.
+    step_tagged = tr.save_checkpoint(run_dir, tag="step_anchor")
     assert find_latest_resumable_checkpoint(run_dir) == ckpt1
 
     tr.train_step(stream)
@@ -419,7 +421,7 @@ def test_checkpoint_optimizer_pruning_latest_finder_and_auto_resume(tmp_path: Pa
     tr.train_step(stream)
     ckpt3 = tr.save_checkpoint(run_dir)
 
-    # Milestone weights + meta survive everywhere; optimizer state survives only on latest step_* and custom tags.
+    # Milestone weights + meta survive everywhere; optimizer state survives only on latest numeric step_* and custom tags.
     for old_ckpt in (ckpt1, ckpt2):
         assert (old_ckpt / "model.safetensors").is_file()
         assert (old_ckpt / "meta.json").is_file()
@@ -427,18 +429,41 @@ def test_checkpoint_optimizer_pruning_latest_finder_and_auto_resume(tmp_path: Pa
     assert (ckpt3 / "model.safetensors").is_file()
     assert (ckpt3 / "trainer_state.pt").is_file()
     assert (tagged / "trainer_state.pt").is_file()
+    assert (step_tagged / "trainer_state.pt").is_file()
+    assert find_latest_resumable_checkpoint(run_dir) == ckpt3
+
+    # Numeric >7-digit milestone step_10000000 sorts above step_2000000 (not lexicographically below it).
+    tr.step = 2_000_000
+    ckpt_2m = tr.save_checkpoint(run_dir)
+    tr.step = 10_000_000
+    ckpt_10m = tr.save_checkpoint(run_dir)
+    assert find_latest_resumable_checkpoint(run_dir) == ckpt_10m
+    assert not (ckpt_2m / "trainer_state.pt").exists()
+    assert (ckpt_10m / "trainer_state.pt").is_file()
+    tr.step = 3
 
     # Partial/incomplete newer checkpoint directory is ignored by find_latest_resumable_checkpoint.
-    partial_dir = run_dir / "checkpoints" / "step_0000004"
+    partial_dir = run_dir / "checkpoints" / "step_10000001"
     partial_dir.mkdir(parents=True)
     (partial_dir / "model.safetensors.partial").write_bytes(b"incomplete")
-    assert find_latest_resumable_checkpoint(run_dir) == ckpt3
+    assert find_latest_resumable_checkpoint(run_dir) == ckpt_10m
 
     # Attempting to resume training from a pruned milestone checkpoint fails explicitly.
     tr_check = Trainer(cfg, device=torch.device("cpu"))
     with pytest.raises(FileNotFoundError, match="Optimizer state missing"):
         tr_check.load_checkpoint(ckpt1)
-    assert tr_check.load_checkpoint(ckpt3) == 3
+    assert tr_check.load_checkpoint(ckpt_10m) == 10_000_000
+
+    # Legacy checkpoint without "rng_state" loads cleanly and advances RNG past Step-0 seed.
+    legacy_state = torch.load(ckpt_10m / "trainer_state.pt", map_location="cpu", weights_only=True)
+    assert "rng_state" in legacy_state
+    del legacy_state["rng_state"]
+    torch.save(legacy_state, ckpt_10m / "trainer_state.pt")
+    torch.manual_seed(cfg.train.seed)
+    step0_draw = torch.rand(4)
+    tr_legacy = Trainer(cfg, device=torch.device("cpu"))
+    assert tr_legacy.load_checkpoint(ckpt_10m) == 10_000_000
+    assert not torch.allclose(torch.rand(4), step0_draw)
 
     # keep_optimizer_states=0 disables pruning completely.
     keep_all_dir = tmp_path / "keep_all"
@@ -542,3 +567,219 @@ def test_checkpoint_optimizer_pruning_latest_finder_and_auto_resume(tmp_path: Pa
     assert not (auto_out / "checkpoints" / "step_0000002" / "trainer_state.pt").exists()
     assert (auto_out / "checkpoints" / "step_0000002" / "model.safetensors").is_file()
     assert (auto_out / "checkpoints" / "step_0000004" / "trainer_state.pt").is_file()
+
+
+def test_pre_checkpoint_requeue_mid_epoch_sampler_parity_and_private_perms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import json
+    import os
+    import stat
+
+    import numpy as np
+    import yaml
+
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file as load_safetensors
+
+    from nursery.data.stretch_dataset import BabyViewStretchDataset
+    from scripts.train import main as train_main
+
+    staging = tmp_path / "staging_parity"
+    (staging / "manifests").mkdir(parents=True)
+    (staging / "videos_compact").mkdir(parents=True)
+    (staging / "caches" / "imu_200hz").mkdir(parents=True)
+    (staging / "caches" / "tiers" / "10pct").mkdir(parents=True)
+
+    # 3 videos x 120s = 6 stretches (with micro_stretches=2, target_stretches=2 -> 3 steps/epoch).
+    recs = []
+    for idx in range(3):
+        uvid = f"vid_{idx}"
+        (staging / "videos_compact" / f"{uvid}.mp4").write_bytes(b"stub")
+        np.save(staging / "caches" / "imu_200hz" / f"{uvid}.npy", np.zeros((24000, 9), dtype=np.float32))
+        recs.append({"unique_video_id": uvid, "split": "train", "prefix_tier": "10%", "duration_sec": 120.0})
+
+    (staging / "manifests" / "babyview_nested_prefix_manifest.private.json").write_text(
+        json.dumps({"recordings": recs}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "nursery.data.stretch_dataset.decode_video_timestamps",
+        lambda p, ts, *, height=48, width=32: np.full(
+            (len(ts), 3, height, width),
+            float(int(Path(p).stem.split("_")[-1]) + 1) * 0.1,
+            dtype=np.float32,
+        ),
+    )
+
+    cfg_yaml = tmp_path / "parity_stage1.yaml"
+    cfg_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "base": str((REPO / "configs" / "stage1_world_carving.yaml").resolve()),
+                "data": {
+                    "height": 48,
+                    "width": 32,
+                    "clips_per_stretch": 2,
+                    "frames_per_clip": 3,
+                    "num_workers": 0,
+                },
+                "model": {
+                    "vision_dim": 64,
+                    "vision_depth": 2,
+                    "vision_heads": 4,
+                    "proj_dim": 64,
+                    "align_dim": 32,
+                    "pred_dim": 48,
+                    "pred_depth": 2,
+                    "pred_heads": 4,
+                    "action_conv_dim": 32,
+                    "action_tokens": 4,
+                },
+                "loss": {"sigreg_num_slices": 32},
+                "optim": {"precision": "fp32", "warmup_steps": 2, "max_steps": 5},
+                "train": {
+                    "seed": 17,
+                    "target_stretches_per_step": 2,
+                    "micro_stretches_per_gpu": 2,
+                    "log_every": 1,
+                    "checkpoint_every": 2,
+                    "keep_optimizer_states": 1,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Pre-first-checkpoint requeue (trainer.step == 0): stale steps 1..2 + truncated JSON must be trimmed!
+    pre_ckpt_out = tmp_path / "pre_ckpt_requeue"
+    pre_ckpt_out.mkdir(parents=True)
+    stale_metrics = pre_ckpt_out / "metrics.jsonl"
+    stale_metrics.write_text(
+        '{"step": 1, "loss_total": 123.0}\n{"step": 2, "truncated_',
+        encoding="utf-8",
+    )
+
+    prev_umask = os.umask(0o022)
+    try:
+        rc_pre = train_main(
+            [
+                "--config",
+                str(cfg_yaml),
+                "--staging-root",
+                str(staging),
+                "--control",
+                "video_only",
+                "--out-dir",
+                str(pre_ckpt_out),
+                "--max-steps",
+                "2",
+                "--auto-resume",
+            ]
+        )
+        assert rc_pre == 0
+        parsed_pre = [json.loads(line) for line in stale_metrics.read_text(encoding="utf-8").splitlines()]
+        assert [r["step"] for r in parsed_pre] == [1, 2]
+        assert parsed_pre[0]["loss_total"] != 123.0
+
+        # Verify DMSP #15815 owner-private permissions even under permissive umask 022.
+        ckpt_step2 = pre_ckpt_out / "checkpoints" / "step_0000002"
+        for priv_dir in (pre_ckpt_out, pre_ckpt_out / "checkpoints", ckpt_step2):
+            assert stat.S_IMODE(priv_dir.stat().st_mode) == 0o700
+        for priv_file in (
+            pre_ckpt_out / "resolved_config.json",
+            stale_metrics,
+            ckpt_step2 / "model.safetensors",
+            ckpt_step2 / "trainer_state.pt",
+            ckpt_step2 / "meta.json",
+        ):
+            assert stat.S_IMODE(priv_file.stat().st_mode) == 0o600
+    finally:
+        os.umask(prev_umask)
+
+    # 2. Mid-epoch crash at step 2 (2/3 of epoch 0) + --auto-resume to step 5 (2/3 of epoch 1)
+    # must visit the exact same (epoch, stretch_index) sequence and produce identical weights
+    # as an uninterrupted 5-step run!
+    orig_getitem = BabyViewStretchDataset.__getitem__
+    visited: list[tuple[int, int]] = []
+
+    def _spy_getitem(self: BabyViewStretchDataset, index: int) -> dict[str, np.ndarray]:
+        visited.append((self._current_epoch(), int(index)))
+        return orig_getitem(self, index)
+
+    monkeypatch.setattr(BabyViewStretchDataset, "__getitem__", _spy_getitem)
+
+    full_out = tmp_path / "uninterrupted_5steps"
+    visited.clear()
+    assert (
+        train_main(
+            [
+                "--config",
+                str(cfg_yaml),
+                "--staging-root",
+                str(staging),
+                "--control",
+                "video_only",
+                "--out-dir",
+                str(full_out),
+                "--max-steps",
+                "5",
+            ]
+        )
+        == 0
+    )
+    full_visited = list(visited)
+    assert len(full_visited) == 10  # 5 steps * 2 stretches/step across epoch 0 (6) + epoch 1 (4)
+    assert [ep for ep, _ in full_visited] == [0, 0, 0, 0, 0, 0, 1, 1, 1, 1]
+    # Epoch 0 and Epoch 1 visit every stretch without intra-epoch duplicates.
+    assert len({idx for ep, idx in full_visited if ep == 0}) == 6
+
+    resumed_out = tmp_path / "resumed_mid_epoch_5steps"
+    visited.clear()
+    assert (
+        train_main(
+            [
+                "--config",
+                str(cfg_yaml),
+                "--staging-root",
+                str(staging),
+                "--control",
+                "video_only",
+                "--out-dir",
+                str(resumed_out),
+                "--max-steps",
+                "2",
+                "--auto-resume",
+            ]
+        )
+        == 0
+    )
+    seg1_visited = list(visited)
+    assert len(seg1_visited) == 4  # Mid-epoch stop after 2 of 3 batches in epoch 0!
+
+    visited.clear()
+    assert (
+        train_main(
+            [
+                "--config",
+                str(cfg_yaml),
+                "--staging-root",
+                str(staging),
+                "--control",
+                "video_only",
+                "--out-dir",
+                str(resumed_out),
+                "--max-steps",
+                "5",
+                "--auto-resume",
+            ]
+        )
+        == 0
+    )
+    seg2_visited = list(visited)
+    assert seg1_visited + seg2_visited == full_visited
+
+    full_sd = load_safetensors(str(full_out / "checkpoints" / "step_0000005" / "model.safetensors"))
+    resumed_sd = load_safetensors(str(resumed_out / "checkpoints" / "step_0000005" / "model.safetensors"))
+    for k, v in full_sd.items():
+        assert torch.allclose(v, resumed_sd[k], atol=1e-6), f"Mismatch after mid-epoch resume in {k}"

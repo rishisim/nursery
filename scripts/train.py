@@ -10,8 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
+from torch.utils.data import DataLoader, Sampler
 
 from nursery.data.stretch_dataset import (
     VALID_CONTROL_ARMS,
@@ -23,7 +22,6 @@ from nursery.training.config import load_experiment_config
 from nursery.training.distributed import (
     destroy_distributed,
     init_distributed,
-    is_distributed,
     is_main_process,
 )
 from nursery.training.trainer import Trainer, find_latest_resumable_checkpoint
@@ -73,24 +71,70 @@ def resolve_staging_data_overrides(
     return resolved
 
 
+class _ResumableEpochBatchSampler(Sampler[list[int]]):
+    """Deterministic epoch-seeded batch sampler supporting single-GPU, DDP, and exact mid-epoch resume."""
+
+    def __init__(
+        self,
+        dataset_len: int,
+        *,
+        batch_size: int,
+        seed: int = 0,
+        rank: int = 0,
+        world_size: int = 1,
+    ) -> None:
+        self.dataset_len = int(dataset_len)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.rank = int(rank)
+        self.world_size = max(1, int(world_size))
+        self.batches_per_epoch = (
+            (self.dataset_len // self.world_size // self.batch_size) if self.batch_size > 0 else 0
+        )
+        self.epoch = 0
+        self.start_batch = 0
+
+    def set_epoch(self, epoch: int, *, start_batch: int = 0) -> None:
+        self.epoch = max(0, int(epoch))
+        self.start_batch = max(0, min(self.batches_per_epoch, int(start_batch)))
+
+    def __len__(self) -> int:
+        return max(0, self.batches_per_epoch - self.start_batch)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        if self.batches_per_epoch <= 0:
+            return
+        g = torch.Generator()
+        g.manual_seed(self.seed + self.epoch)
+        perm = torch.randperm(self.dataset_len, generator=g).tolist()
+        samples_per_rank = self.batches_per_epoch * self.batch_size
+        total_used = samples_per_rank * self.world_size
+        rank_indices = perm[self.rank : total_used : self.world_size]
+        for batch_idx in range(self.start_batch, self.batches_per_epoch):
+            lo = batch_idx * self.batch_size
+            yield rank_indices[lo : lo + self.batch_size]
+
+
 def _infinite_batches(
     loader: DataLoader[Any],
     dataset: BabyViewStretchDataset,
-    sampler: DistributedSampler[Any] | None,
+    batch_sampler: _ResumableEpochBatchSampler,
     *,
     start_epoch: int = 0,
+    start_batch_offset: int = 0,
 ) -> Iterator[dict[str, Any]]:
     epoch = max(0, int(start_epoch))
+    offset = max(0, int(start_batch_offset))
     while True:
         dataset.set_epoch(epoch)
-        if sampler is not None:
-            sampler.set_epoch(epoch)
+        batch_sampler.set_epoch(epoch, start_batch=offset)
         yield from loader
         epoch += 1
+        offset = 0
 
 
 def _trim_metrics_after_step(metrics_path: Path, max_step: int) -> None:
-    """Keep only JSONL metric lines with ``step <= max_step`` after a checkpoint resume."""
+    """Keep only valid JSONL metric lines with ``step <= max_step`` after a restart/resume."""
     if not metrics_path.is_file():
         return
     kept: list[str] = []
@@ -112,6 +156,7 @@ def _trim_metrics_after_step(metrics_path: Path, max_step: int) -> None:
     if modified:
         tmp_path = metrics_path.with_suffix(".jsonl.partial")
         tmp_path.write_text(("".join(f"{line}\n" for line in kept)), encoding="utf-8")
+        os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, metrics_path)
 
 
@@ -200,28 +245,30 @@ def main(argv: list[str] | None = None) -> int:
                 f"Run scripts/build_caches.py --prefix-tier {cfg.data.prefix_tier} first."
             )
 
-        sampler: DistributedSampler[Any] | None = (
-            DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
-            if is_distributed()
-            else None
-        )
-        loader = DataLoader(
-            dataset,
+        batch_sampler = _ResumableEpochBatchSampler(
+            len(dataset),
             batch_size=cfg.train.micro_stretches_per_gpu,
-            shuffle=(sampler is None),
-            sampler=sampler,
-            num_workers=cfg.data.num_workers,
-            pin_memory=torch.cuda.is_available(),
-            drop_last=True,
-            worker_init_fn=_worker_init,
-            persistent_workers=cfg.data.num_workers > 0,
-            multiprocessing_context="spawn" if cfg.data.num_workers > 0 else None,
+            seed=cfg.train.seed,
+            rank=rank,
+            world_size=world_size,
         )
-        if len(loader) == 0:
+        if batch_sampler.batches_per_epoch == 0:
             raise RuntimeError(
                 f"Training DataLoader has 0 batches (dataset stretches={len(dataset)}, "
                 f"micro_stretches={cfg.train.micro_stretches_per_gpu}, world_size={world_size})."
             )
+        loader_gen = torch.Generator()
+        loader_gen.manual_seed(cfg.train.seed)
+        loader = DataLoader(
+            dataset,
+            batch_sampler=batch_sampler,
+            num_workers=cfg.data.num_workers,
+            pin_memory=torch.cuda.is_available(),
+            worker_init_fn=_worker_init,
+            generator=loader_gen,
+            persistent_workers=cfg.data.num_workers > 0,
+            multiprocessing_context="spawn" if cfg.data.num_workers > 0 else None,
+        )
 
         out_dir = Path(cfg.train.out_dir)
         resume_ckpt: Path | None = args.resume
@@ -240,14 +287,25 @@ def main(argv: list[str] | None = None) -> int:
         metrics_path = out_dir / "metrics.jsonl"
         if is_main_process():
             out_dir.mkdir(parents=True, exist_ok=True)
-            if trainer.step > 0:
-                _trim_metrics_after_step(metrics_path, trainer.step)
-            (out_dir / "resolved_config.json").write_text(
+            os.chmod(out_dir, 0o700)
+            _trim_metrics_after_step(metrics_path, trainer.step)
+            tmp_cfg = out_dir / "resolved_config.json.partial"
+            tmp_cfg.write_text(
                 json.dumps(cfg.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
+            os.chmod(tmp_cfg, 0o600)
+            os.replace(tmp_cfg, out_dir / "resolved_config.json")
 
-        start_epoch = (trainer.step * trainer.grad_accum) // max(1, len(loader))
-        batch_iter = _infinite_batches(loader, dataset, sampler, start_epoch=start_epoch)
+        consumed_batches = trainer.step * trainer.grad_accum
+        start_epoch = consumed_batches // batch_sampler.batches_per_epoch
+        start_batch_offset = consumed_batches % batch_sampler.batches_per_epoch
+        batch_iter = _infinite_batches(
+            loader,
+            dataset,
+            batch_sampler,
+            start_epoch=start_epoch,
+            start_batch_offset=start_batch_offset,
+        )
         while trainer.step < cfg.optim.max_steps:
             stats = trainer.train_step(batch_iter)
             if is_main_process() and (
@@ -257,8 +315,11 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 line = json.dumps(stats, sort_keys=True)
                 print(line, flush=True)
+                new_metrics = not metrics_path.exists()
                 with metrics_path.open("a", encoding="utf-8") as fh:
                     fh.write(line + "\n")
+                if new_metrics:
+                    os.chmod(metrics_path, 0o600)
             if trainer.step % cfg.train.checkpoint_every == 0 or trainer.step == cfg.optim.max_steps:
                 trainer.save_checkpoint(out_dir)
 

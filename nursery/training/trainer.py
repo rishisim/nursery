@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -122,6 +123,19 @@ def _safe_float(val: Tensor | float) -> float | None:
     return f if math.isfinite(f) else None
 
 
+_MILESTONE_STEP_RE = re.compile(r"^step_(\d+)$")
+
+
+def _parse_milestone_step(ckpt_dir: Path) -> int | None:
+    match = _MILESTONE_STEP_RE.match(ckpt_dir.name)
+    return int(match.group(1)) if match is not None else None
+
+
+def _mkdir_private(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
 def _is_resumable_checkpoint_dir(ckpt_dir: Path) -> bool:
     return (
         ckpt_dir.is_dir()
@@ -132,14 +146,19 @@ def _is_resumable_checkpoint_dir(ckpt_dir: Path) -> bool:
 
 
 def find_latest_resumable_checkpoint(out_dir: Path) -> Path | None:
-    """Return the newest complete ``checkpoints/step_*`` directory with optimizer state, or ``None``."""
+    """Return the newest complete numeric ``checkpoints/step_<N>`` directory with optimizer state."""
     ckpt_root = Path(out_dir) / "checkpoints"
     if not ckpt_root.is_dir():
         return None
-    for cand in sorted(ckpt_root.glob("step_*"), reverse=True):
-        if _is_resumable_checkpoint_dir(cand):
-            return cand
-    return None
+    candidates: list[tuple[int, Path]] = []
+    for cand in ckpt_root.iterdir():
+        step_num = _parse_milestone_step(cand)
+        if step_num is not None and _is_resumable_checkpoint_dir(cand):
+            candidates.append((step_num, cand))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 class Trainer:
@@ -374,12 +393,16 @@ class Trainer:
         return summary
 
     def save_checkpoint(self, out_dir: Path, tag: str | None = None) -> Path:
-        """Atomically save model weights (safetensors), optimizer state, and metadata."""
-        ckpt_dir = Path(out_dir) / "checkpoints" / (tag or f"step_{self.step:07d}")
+        """Atomically save model weights (safetensors), optimizer/RNG state, and metadata."""
+        out_root = Path(out_dir)
+        ckpt_root = out_root / "checkpoints"
+        ckpt_dir = ckpt_root / (tag or f"step_{self.step:07d}")
         if not is_main_process():
             barrier()
             return ckpt_dir
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        _mkdir_private(out_root)
+        _mkdir_private(ckpt_root)
+        _mkdir_private(ckpt_dir)
 
         # Save model weights cleanly without weight-tying duplication errors in safetensors.
         model_sd = {k: v.detach().cpu().contiguous() for k, v in self.raw_model.state_dict().items()}
@@ -387,16 +410,23 @@ class Trainer:
             model_sd.pop("language.lm_head.weight")
         tmp_model = ckpt_dir / "model.safetensors.partial"
         save_safetensors(model_sd, str(tmp_model))
+        os.chmod(tmp_model, 0o600)
         os.replace(tmp_model, ckpt_dir / "model.safetensors")
+
+        rng_state: dict[str, Tensor] = {"cpu": torch.get_rng_state()}
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            rng_state["cuda"] = torch.cuda.get_rng_state(self.device)
 
         extra_state: dict[str, Any] = {
             "step": self.step,
             "optimizer": self.optimizer.state_dict(),
+            "rng_state": rng_state,
         }
         if self.norton is not None:
             extra_state["norton"] = self.norton.state_dict()
         tmp_opt = ckpt_dir / "trainer_state.pt.partial"
         torch.save(extra_state, tmp_opt)
+        os.chmod(tmp_opt, 0o600)
         os.replace(tmp_opt, ckpt_dir / "trainer_state.pt")
 
         meta = {
@@ -405,20 +435,25 @@ class Trainer:
         }
         tmp_meta = ckpt_dir / "meta.json.partial"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.chmod(tmp_meta, 0o600)
         os.replace(tmp_meta, ckpt_dir / "meta.json")
 
         keep_opt = self.config.train.keep_optimizer_states
         if tag is None and keep_opt > 0:
-            ckpt_root = Path(out_dir) / "checkpoints"
-            resumable = [d for d in sorted(ckpt_root.glob("step_*")) if _is_resumable_checkpoint_dir(d)]
-            for old_dir in resumable[:-keep_opt]:
+            resumable_steps: list[tuple[int, Path]] = []
+            for cand in ckpt_root.iterdir():
+                step_num = _parse_milestone_step(cand)
+                if step_num is not None and _is_resumable_checkpoint_dir(cand):
+                    resumable_steps.append((step_num, cand))
+            resumable_steps.sort(key=lambda item: item[0])
+            for _, old_dir in resumable_steps[:-keep_opt]:
                 (old_dir / "trainer_state.pt").unlink(missing_ok=True)
 
         barrier()
         return ckpt_dir
 
     def load_checkpoint(self, ckpt_dir: Path) -> int:
-        """Restore model weights, Norton state, optimizer state, and global step."""
+        """Restore model weights, Norton state, optimizer/RNG state, and global step."""
         ckpt_dir = Path(ckpt_dir)
         state_path = ckpt_dir / "trainer_state.pt"
         if not state_path.is_file():
@@ -438,6 +473,36 @@ class Trainer:
         self.optimizer.load_state_dict(state["optimizer"])
         if self.norton is not None and "norton" in state:
             self.norton.load_state_dict(state["norton"])
+
+        fallback_seed = (self.config.train.seed + self.step * 100_003 + self.local_rank) & 0x7FFF_FFFF
+        rng_state = state.get("rng_state")
+        restored_cpu = False
+        restored_cuda = False
+        if isinstance(rng_state, dict):
+            cpu_rng = rng_state.get("cpu")
+            if isinstance(cpu_rng, Tensor) and cpu_rng.dtype == torch.uint8:
+                try:
+                    torch.set_rng_state(cpu_rng.cpu())
+                    restored_cpu = True
+                except RuntimeError:
+                    restored_cpu = False
+            cuda_rng = rng_state.get("cuda")
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and isinstance(cuda_rng, Tensor)
+                and cuda_rng.dtype == torch.uint8
+            ):
+                try:
+                    torch.cuda.set_rng_state(cuda_rng.cpu(), device=self.device)
+                    restored_cuda = True
+                except RuntimeError:
+                    restored_cuda = False
+        if not restored_cpu:
+            torch.manual_seed(fallback_seed)
+        if self.device.type == "cuda" and torch.cuda.is_available() and not restored_cuda:
+            torch.cuda.manual_seed_all(fallback_seed)
+
         return self.step
 
 

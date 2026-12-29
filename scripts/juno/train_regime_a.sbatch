@@ -7,6 +7,7 @@
 #SBATCH -t 36:00:00
 #SBATCH -o /scratch/juno/%u/stage0_regime_a/logs/train-%j.out
 #SBATCH -e /scratch/juno/%u/stage0_regime_a/logs/train-%j.err
+#SBATCH --open-mode=append
 set -euo pipefail
 
 # Canonical Regime A Stage 1 / Stage 2 GPU launcher (A30 / H100 / H200 compatible).
