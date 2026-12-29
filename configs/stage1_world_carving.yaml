@@ -1,0 +1,14 @@
+# Stage 1: Unplugged Vision & 3D World Dynamics (Track 1 World Carving only)
+# Run all 5 matched-FLOPs control arms via CLI override:
+#   --control real_imu | video_only | optical_flow | placebo_noise | time_shift
+
+base: base.yaml
+
+model:
+  language_enabled: false
+  use_pixel_anchor: false
+  use_inverse_head: false
+
+train:
+  stage: "world_carving"
+  out_dir: "outputs/runs/regime_a_stage1"

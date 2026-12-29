@@ -1,0 +1,13 @@
+# Pre-Registered Pilot Check 1: Pure Latent LeJEPA+SIGReg+SADL vs + Lightweight Pixel-Patch Anchor
+# Adds a throwaway per-patch normalized RGB prediction head on Game ② masked patches.
+
+base: stage1_world_carving.yaml
+
+model:
+  use_pixel_anchor: true
+
+loss:
+  pixel_anchor_weight: 0.05
+
+train:
+  out_dir: "outputs/runs/regime_a_pilot_pixel_anchor"

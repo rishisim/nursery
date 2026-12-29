@@ -1,0 +1,252 @@
+"""Factorized Predictive Embodied World Learner (Core v1 + clean v2/Regime B hooks).
+
+Composes:
+- ``vision``: Causal K-Frame 3D-RoPE ViT (zero IMU inputs -> zero unplugged shift)
+- ``action_encoder``: Predictor-only continuous 1D-Conv over 200 Hz Δa (matched FLOPs across 5 arms)
+- ``predictor``: 4-layer World Predictor for Game ① (Forward), Game ② (Visual Track),
+  optional Pilot Check 1 (Pixel-Patch Anchor), and optional Pilot Check 2 (Game ③ Inverse)
+- ``language``: Optional Pure Causal LM (``None`` in Stage 1 World Carving, active in Stage 2 Joint)
+- Clean ``None`` hooks for future extensions with zero redesign:
+  - ``audio_encoder`` (v2 Raw Audio)
+  - ``tactile_encoder`` (Regime B Tactile/Force)
+  - ``caption_decoder`` (optional Norton-gated cross-attention caption decoder)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor, nn
+
+from nursery.models.action_encoder import ActionEncoder, ActionEncoderConfig
+from nursery.models.language import CausalLanguageEncoder, LanguageEncoderConfig
+from nursery.models.predictor import (
+    PredictorConfig,
+    WorldPredictor,
+    compute_transition_action_targets,
+    patchify_rgb_targets,
+)
+from nursery.models.vision import (
+    CausalVideoEncoder,
+    VisionEncoderConfig,
+    build_grid_coords,
+    sample_future_patch_mask,
+)
+
+
+@dataclass(frozen=True)
+class WorldLearnerConfig:
+    """Top-level Factorized Predictive architecture config."""
+
+    vision: VisionEncoderConfig = field(default_factory=VisionEncoderConfig)
+    action: ActionEncoderConfig = field(default_factory=ActionEncoderConfig)
+    predictor: PredictorConfig = field(default_factory=PredictorConfig)
+    language: LanguageEncoderConfig | None = None
+    game2_visible_ratio: float = 0.10
+    detach_pred_target: bool = False
+
+
+class EmbodiedWorldLearner(nn.Module):
+    """Canonical Core v1 Factorized Predictive Learner."""
+
+    def __init__(
+        self,
+        config: WorldLearnerConfig | None = None,
+        *,
+        audio_encoder: nn.Module | None = None,
+        tactile_encoder: nn.Module | None = None,
+        caption_decoder: nn.Module | None = None,
+    ) -> None:
+        super().__init__()
+        self.config = config or WorldLearnerConfig()
+        c = self.config
+
+        self.vision = CausalVideoEncoder(c.vision)
+        self.action_encoder = ActionEncoder(c.action)
+        self.predictor = WorldPredictor(c.predictor)
+        self.language: CausalLanguageEncoder | None = (
+            CausalLanguageEncoder(c.language) if c.language is not None else None
+        )
+
+        # Clean v2 / Regime B / Norton-gated captioning extension hooks (None in v1).
+        self.audio_encoder: nn.Module | None = audio_encoder
+        self.tactile_encoder: nn.Module | None = tactile_encoder
+        self.caption_decoder: nn.Module | None = caption_decoder
+
+    def forward_world_carving(
+        self,
+        frames: Tensor,
+        action: Tensor,
+        *,
+        extra_sensory_tokens: Tensor | None = None,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, Tensor]:
+        """Run Track 1 (Game ① Forward + Game ② Visual Track + optional Pilot Checks 1 & 2).
+
+        Args:
+            frames: ``(N_clips, K, 3, H, W)`` float tensor.
+            action: ``(N_clips, 9, L_a)`` continuous action/control tensor.
+        """
+        n_clips, num_frames, _, _, _ = frames.shape
+        if num_frames < 2:
+            raise ValueError(f"World carving requires K >= 2 frames, got {num_frames}")
+
+        # Pass 1: Dense block-causal pass (H_dense[:, :K-1] has zero future leakage).
+        dense = self.vision.encode_dense(frames)
+        h_dense = dense["h"]  # (N, K, P, D_v)
+        z_dense = dense["z"]  # (N, K, P, D_z)
+        grid_h = int(dense["grid_hw"][0].item())
+        grid_w = int(dense["grid_hw"][1].item())
+        num_patches = grid_h * grid_w
+
+        z_target_full = z_dense[:, num_frames - 1]
+        if self.config.detach_pred_target:
+            z_target_full = z_target_full.detach()
+
+        # Coordinates for past (0..K-2) and full future frame (K-1).
+        past_t, past_h, past_w = build_grid_coords(num_frames - 1, grid_h, grid_w, device=frames.device)
+        past_t_b = past_t.unsqueeze(0).expand(n_clips, -1)
+        past_h_b = past_h.unsqueeze(0).expand(n_clips, -1)
+        past_w_b = past_w.unsqueeze(0).expand(n_clips, -1)
+
+        _, fut_h_1, fut_w_1 = build_grid_coords(1, grid_h, grid_w, device=frames.device)
+        fut_t_b = torch.full((n_clips, num_patches), num_frames - 1, device=frames.device, dtype=torch.long)
+        fut_h_b = fut_h_1.unsqueeze(0).expand(n_clips, -1)
+        fut_w_b = fut_w_1.unsqueeze(0).expand(n_clips, -1)
+
+        # Game ① (Forward): past 100% visible + Δa -> predict 100% masked f_K.
+        action_tokens = self.action_encoder(action)
+        ctx_game1 = h_dense[:, : num_frames - 1].reshape(n_clips, (num_frames - 1) * num_patches, -1)
+        pred_game1 = self.predictor(
+            ctx_h=ctx_game1,
+            ctx_pos_t=past_t_b,
+            ctx_pos_h=past_h_b,
+            ctx_pos_w=past_w_b,
+            action_tokens=action_tokens,
+            target_pos_t=fut_t_b,
+            target_pos_h=fut_h_b,
+            target_pos_w=fut_w_b,
+            extra_sensory_tokens=extra_sensory_tokens,
+            return_pixel_pred=False,
+        )
+        loss_game1 = F.mse_loss(pred_game1["z_pred"].float(), z_target_full.float())
+
+        # Pass 2 — Game ② (Visual Track): physically mask 90% of f_K, hide Δa (null tokens).
+        vis_idx, mask_idx = sample_future_patch_mask(
+            n_clips,
+            num_patches,
+            visible_ratio=self.config.game2_visible_ratio,
+            device=frames.device,
+            generator=generator,
+        )
+        masked = self.vision.encode_masked(frames, vis_idx)
+        null_action_tokens = self.action_encoder.get_null_tokens(n_clips)
+
+        mask_t_b = torch.full(
+            (n_clips, mask_idx.shape[1]), num_frames - 1, device=frames.device, dtype=torch.long
+        )
+        mask_h_b = torch.div(mask_idx, grid_w, rounding_mode="floor")
+        mask_w_b = mask_idx % grid_w
+
+        pred_game2 = self.predictor(
+            ctx_h=masked["h_vis"],
+            ctx_pos_t=masked["pos_t"],
+            ctx_pos_h=masked["pos_h"],
+            ctx_pos_w=masked["pos_w"],
+            action_tokens=null_action_tokens,
+            target_pos_t=mask_t_b,
+            target_pos_h=mask_h_b,
+            target_pos_w=mask_w_b,
+            extra_sensory_tokens=None,
+        )
+        mask_idx_z = mask_idx.unsqueeze(-1).expand(-1, -1, z_target_full.shape[-1])
+        z_target_masked = torch.gather(z_target_full, dim=1, index=mask_idx_z)
+        loss_game2 = F.mse_loss(pred_game2["z_pred"].float(), z_target_masked.float())
+
+        out: dict[str, Tensor] = {
+            "h_dense": h_dense,
+            "z_dense": z_dense,
+            "clip_embed": dense["clip_embed"],
+            "loss_game1": loss_game1,
+            "loss_game2": loss_game2,
+            "z_pred_game1": pred_game1["z_pred"],
+            "z_pred_game2": pred_game2["z_pred"],
+        }
+
+        # Pilot Check 1: Optional lightweight Pixel-Patch Anchor on Game ② masked patches.
+        if "pixel_pred" in pred_game2:
+            rgb_patches = patchify_rgb_targets(frames[:, num_frames - 1], self.config.vision.patch_size)
+            mask_idx_p = mask_idx.unsqueeze(-1).expand(-1, -1, rgb_patches.shape[-1])
+            rgb_masked = torch.gather(rgb_patches, dim=1, index=mask_idx_p)
+            out["loss_pixel_anchor"] = F.mse_loss(pred_game2["pixel_pred"].float(), rgb_masked.float())
+
+        # Pilot Check 2: Optional Game ③ Inverse head predicting Δa from unmasked transitions.
+        if self.predictor.inverse_head is not None:
+            inv_pred = self.predictor.predict_inverse_action(h_dense)
+            inv_target = compute_transition_action_targets(action, num_frames - 1)
+            out["loss_inverse"] = F.mse_loss(inv_pred.float(), inv_target.float())
+
+        return out
+
+    def forward(
+        self,
+        batch: dict[str, Tensor],
+        *,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, Any]:
+        """Run unified stretch forward pass (Stage 1 world carving or Stage 2 joint).
+
+        Expects stretch-shaped batch tensors:
+        - ``frames``: ``(B, M, K, 3, H, W)``
+        - ``action``: ``(B, M, 9, L_a)``
+        - Optional ``utt_tokens``: ``(B, U, L_tok)`` and ``utt_valid``: ``(B, U)``
+        """
+        frames = batch["frames"]
+        action = batch["action"]
+        bsz, m_clips, k_frames, ch, height, width = frames.shape
+        frames_flat = frames.reshape(bsz * m_clips, k_frames, ch, height, width)
+        action_flat = action.reshape(bsz * m_clips, action.shape[2], action.shape[3])
+
+        extra_parts: list[Tensor] = []
+        if self.audio_encoder is not None and "audio" in batch:
+            audio = batch["audio"]
+            if audio.ndim >= 3 and audio.shape[:2] == (bsz, m_clips):
+                audio = audio.reshape(bsz * m_clips, *audio.shape[2:])
+            extra_parts.append(self.audio_encoder(audio))
+        if self.tactile_encoder is not None and "tactile" in batch:
+            tactile = batch["tactile"]
+            if tactile.ndim >= 3 and tactile.shape[:2] == (bsz, m_clips):
+                tactile = tactile.reshape(bsz * m_clips, *tactile.shape[2:])
+            extra_parts.append(self.tactile_encoder(tactile))
+        extra_tokens: Tensor | None = (
+            None
+            if not extra_parts
+            else (extra_parts[0] if len(extra_parts) == 1 else torch.cat(extra_parts, dim=1))
+        )
+
+        out: dict[str, Any] = self.forward_world_carving(
+            frames_flat,
+            action_flat,
+            extra_sensory_tokens=extra_tokens,
+            generator=generator,
+        )
+        out["clip_embed_stretch"] = out["clip_embed"].reshape(bsz, m_clips, -1)
+
+        if self.language is not None and "utt_tokens" in batch:
+            lang_out = self.language(
+                batch["utt_tokens"],
+                valid_mask=batch.get("utt_valid"),
+                compute_lm_loss=True,
+            )
+            out["lm_loss"] = lang_out["lm_loss"]
+            out["token_align"] = lang_out["token_align"]
+            out["lang_logits"] = lang_out["logits"]
+
+        return out
+
+    def unplugged_vision_encoder(self) -> CausalVideoEncoder:
+        """Return the standalone Vision Encoder for cue-unplugged evaluation."""
+        return self.vision

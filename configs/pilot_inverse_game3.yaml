@@ -1,0 +1,14 @@
+# Pre-Registered Pilot Check 2: Core Forward+Track vs + Game ③ Inverse Action Prediction
+# Dedicated follow-up ablation on real_imu vs video_only (kept out of primary 5-arm matrix
+# so placebo_noise is not artificially sabotaged by predicting random static).
+
+base: stage1_world_carving.yaml
+
+model:
+  use_inverse_head: true
+
+loss:
+  inverse_weight: 0.1
+
+train:
+  out_dir: "outputs/runs/regime_a_pilot_inverse_game3"

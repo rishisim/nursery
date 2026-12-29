@@ -1,0 +1,20 @@
+# Stage 2: Developmental Joint Language Acquisition Slopes (Tracks 1 + 2 + 3)
+# Track 1 (World Carving): 100% Step 0 -> End
+# Track 2 (Pure Causal LM): 100% Step 0 -> End (zero video gradient bleed)
+# Track 3 (Causal Norton): smooth ramp 0 -> 100% + Pilot Check 3 freq-bucket telemetry
+# Sweep unique-hour curves via: --prefix-tier 10% | 25% | 50% | 100%
+
+base: base.yaml
+
+model:
+  language_enabled: true
+
+loss:
+  lm_weight: 1.0
+  norton_weight: 1.0
+  norton_ramp_start_step: 0
+  norton_ramp_end_step: 2000
+
+train:
+  stage: "developmental_joint"
+  out_dir: "outputs/runs/regime_a_stage2"

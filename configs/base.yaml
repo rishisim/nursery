@@ -1,0 +1,99 @@
+# Canonical Final Core v1 Factorized Predictive Configuration
+# Scale: ViT-B (D=768, L=12, H=12, head_dim=64) matching EgoBabyVLM / BabyZWM targets
+# Input: 256x144 portrait (16x9 = 144 patches/frame @ patch_size=16, isotropic 3D-RoPE)
+# Batch: 32 stretches x 8 clips = 256 clips/step
+
+data:
+  prefix_tier: "10%"
+  control_arm: "real_imu"
+  stretch_sec: 60.0
+  clips_per_stretch: 8
+  frames_per_clip: 6
+  clip_fps: 2.0
+  height: 256
+  width: 144
+  imu_hz: 200.0
+  flow_hz: 15.0
+  max_utterances: 16
+  max_utt_tokens: 32
+  min_transcript_conf: 0.5
+  time_shift_min_sec: 30.0
+  num_workers: 4
+
+model:
+  vision_dim: 768
+  vision_depth: 12
+  vision_heads: 12
+  patch_size: 16
+  proj_dim: 768
+  align_dim: 512
+
+  action_channels: 9
+  action_conv_dim: 128
+  action_tokens: 8
+
+  pred_dim: 384
+  pred_depth: 4
+  pred_heads: 6
+  game2_visible_ratio: 0.10
+  detach_pred_target: false
+  use_pixel_anchor: false
+  use_inverse_head: false
+
+  language_enabled: false
+  vocab_size: 8192
+  lang_dim: 768
+  lang_depth: 12
+  lang_heads: 12
+  lang_max_seq_len: 128
+  dropout: 0.0
+  grad_checkpointing: false
+
+loss:
+  game1_weight: 1.0
+  game2_weight: 1.0
+  sigreg_weight: 0.05
+  sigreg_num_slices: 1024
+  sigreg_t_max: 3.0
+  sigreg_n_points: 17
+  sigreg_chunk_slots: 64
+
+  sadl_mode: "reference_excitation_free_energy"
+  sadl_output_weight: 0.015
+  sadl_bridge_weight: 0.01
+  sadl_ridge: 0.001
+  sadl_snr: 9.0
+  sadl_demand_alpha: 0.5
+
+  pixel_anchor_weight: 0.0
+  inverse_weight: 0.0
+
+  lm_weight: 1.0
+  norton_weight: 1.0
+  norton_align_fraction: 0.15
+  norton_max_lookback_sec: 15.0
+  norton_lse_temp: 0.1
+  norton_sinkhorn_eps: 0.05
+  norton_sinkhorn_iters: 50
+  norton_use_dustbin: true
+  norton_ramp_start_step: 0
+  norton_ramp_end_step: 2000
+
+optim:
+  lr: 0.0003
+  min_lr: 0.00001
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip_norm: 1.0
+  warmup_steps: 1000
+  max_steps: 20000
+  precision: "bf16"
+
+train:
+  stage: "world_carving"
+  seed: 0
+  target_stretches_per_step: 32
+  micro_stretches_per_gpu: 4
+  log_every: 20
+  checkpoint_every: 1000
+  out_dir: "outputs/runs/regime_a_stage1"

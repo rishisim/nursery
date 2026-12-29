@@ -1,0 +1,356 @@
+"""Tests for YAML configs, schedules, end-to-end Trainer steps, and atomic checkpoints."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from nursery.common import REPO
+from nursery.data.stretch_dataset import VALID_CONTROL_ARMS
+from nursery.training.config import load_experiment_config
+
+
+def test_all_canonical_yaml_configs_load_and_validate():
+    base = load_experiment_config(REPO / "configs" / "base.yaml")
+    # Canonical ViT-B, 256x144 portrait, 32 stretches x 8 clips = 256 clips/step.
+    assert base.model.vision_dim == 768
+    assert base.model.vision_depth == 12
+    assert base.model.vision_heads == 12
+    assert (base.data.height, base.data.width) == (256, 144)
+    assert base.train.target_stretches_per_step == 32
+    assert base.data.clips_per_stretch == 8
+    assert base.loss.sigreg_num_slices == 1024
+    assert base.loss.sadl_mode == "reference_excitation_free_energy"
+    assert base.loss.sadl_output_weight == 0.015
+    assert base.loss.sadl_bridge_weight == 0.01
+    assert base.loss.norton_use_dustbin is True
+
+    s1 = load_experiment_config(REPO / "configs" / "stage1_world_carving.yaml")
+    assert s1.train.stage == "world_carving"
+    assert not s1.model.language_enabled
+
+    s2 = load_experiment_config(REPO / "configs" / "stage2_joint.yaml")
+    assert s2.train.stage == "developmental_joint"
+    assert s2.model.language_enabled
+
+    p1 = load_experiment_config(REPO / "configs" / "pilot_pixel_anchor.yaml")
+    assert p1.model.use_pixel_anchor and p1.loss.pixel_anchor_weight > 0.0
+
+    p2 = load_experiment_config(REPO / "configs" / "pilot_inverse_game3.yaml")
+    assert p2.model.use_inverse_head and p2.loss.inverse_weight > 0.0
+
+    # All 5 control arms validate cleanly via override.
+    for arm in VALID_CONTROL_ARMS:
+        c = load_experiment_config(
+            REPO / "configs" / "stage1_world_carving.yaml",
+            overrides={"data": {"control_arm": arm}},
+        )
+        assert c.data.control_arm == arm
+
+    # Invalid control arm or inconsistent pilot toggle raises ValueError.
+    with pytest.raises(ValueError):
+        load_experiment_config(
+            REPO / "configs" / "stage1_world_carving.yaml",
+            overrides={"data": {"control_arm": "bogus_arm"}},
+        )
+    with pytest.raises(ValueError):
+        load_experiment_config(
+            REPO / "configs" / "stage1_world_carving.yaml",
+            overrides={"loss": {"pixel_anchor_weight": 0.1}},
+        )
+
+
+def _synthetic_batch_stream(
+    bsz: int = 2,
+    m_clips: int = 2,
+    k_frames: int = 3,
+    height: int = 48,
+    width: int = 32,
+    u_max: int = 4,
+    seq_len: int = 8,
+    vocab: int = 128,
+) -> Iterator[dict[str, Any]]:
+    import torch
+
+    step = 0
+    while True:
+        g = torch.Generator().manual_seed(100 + step)
+        utt_valid = torch.ones(bsz, u_max, dtype=torch.bool)
+        if bsz > 1:
+            utt_valid[-1] = False  # Always include a silent stretch in batch!
+        utt_tokens = torch.randint(1, vocab, (bsz, u_max, seq_len), generator=g)
+        utt_tokens[:, :, -2:] = 0
+        yield {
+            "frames": torch.randn(bsz, m_clips, k_frames, 3, height, width, generator=g),
+            "action": torch.randn(bsz, m_clips, 9, 120, generator=g),
+            "clip_start_sec": torch.linspace(0.0, 20.0, m_clips).unsqueeze(0).expand(bsz, -1),
+            "clip_end_sec": torch.linspace(3.0, 23.0, m_clips).unsqueeze(0).expand(bsz, -1),
+            "utt_tokens": utt_tokens,
+            "utt_lengths": torch.full((bsz, u_max), seq_len - 2, dtype=torch.long),
+            "utt_onset_sec": torch.linspace(5.0, 30.0, u_max).unsqueeze(0).expand(bsz, -1),
+            "utt_valid": utt_valid,
+            "utt_freq_bucket": torch.tensor([0, 1, 2, 0]).unsqueeze(0).expand(bsz, -1),
+        }
+        step += 1
+
+
+def test_trainer_stage1_stage2_pilots_and_checkpoint_roundtrip(tmp_path: Path):
+    torch = pytest.importorskip("torch")
+    from nursery.training.trainer import (
+        Trainer,
+        compute_cosine_lr,
+        compute_grad_accum_steps,
+        compute_track3_ramp,
+    )
+
+    assert compute_grad_accum_steps(32, 4, world_size=1) == 8
+    assert compute_grad_accum_steps(32, 4, world_size=4) == 2
+    assert compute_track3_ramp(0, start_step=0, end_step=100) == 0.0
+    assert compute_track3_ramp(50, start_step=0, end_step=100) == 0.5
+    assert compute_track3_ramp(150, start_step=0, end_step=100) == 1.0
+    assert compute_cosine_lr(0, lr=1e-3, min_lr=1e-5, warmup_steps=10, max_steps=100) == pytest.approx(1e-4)
+
+    tiny_overrides: dict[str, Any] = {
+        "data": {"height": 48, "width": 32, "clips_per_stretch": 2, "frames_per_clip": 3},
+        "model": {
+            "vision_dim": 64,
+            "vision_depth": 2,
+            "vision_heads": 4,
+            "proj_dim": 64,
+            "align_dim": 32,
+            "pred_dim": 48,
+            "pred_depth": 2,
+            "pred_heads": 4,
+            "action_conv_dim": 32,
+            "action_tokens": 4,
+            "vocab_size": 128,
+            "lang_dim": 64,
+            "lang_depth": 2,
+            "lang_heads": 4,
+            "use_pixel_anchor": True,
+            "use_inverse_head": True,
+        },
+        "loss": {
+            "sigreg_num_slices": 32,
+            "pixel_anchor_weight": 0.05,
+            "inverse_weight": 0.1,
+            "norton_ramp_start_step": 0,
+            "norton_ramp_end_step": 2,
+        },
+        "optim": {"precision": "fp32", "warmup_steps": 2, "max_steps": 10},
+        "train": {"target_stretches_per_step": 4, "micro_stretches_per_gpu": 2},
+    }
+
+    # Stage 1 smoke test with Pilot Check 1 + Pilot Check 2 enabled + grad_accum=2.
+    cfg_s1 = load_experiment_config(REPO / "configs" / "stage1_world_carving.yaml", overrides=tiny_overrides)
+    tr_s1 = Trainer(cfg_s1, device=torch.device("cpu"))
+    assert tr_s1.grad_accum == 2
+
+    # Special/modality learned tokens must be excluded from AdamW weight decay so
+    # extra_sensory_type_embed never decays toward zero during v1 training.
+    no_decay_ids = {id(p) for g in tr_s1.optimizer.param_groups if g["weight_decay"] == 0.0 for p in g["params"]}
+    decay_ids = {id(p) for g in tr_s1.optimizer.param_groups if g["weight_decay"] > 0.0 for p in g["params"]}
+    for special_param in (
+        tr_s1.raw_model.predictor.mask_token,
+        tr_s1.raw_model.predictor.action_type_embed,
+        tr_s1.raw_model.predictor.extra_sensory_type_embed,
+        tr_s1.raw_model.action_encoder.null_tokens,
+    ):
+        assert id(special_param) in no_decay_ids
+    assert id(tr_s1.raw_model.vision.patch_embed.weight) in decay_ids
+
+    ext_before = tr_s1.raw_model.predictor.extra_sensory_type_embed.detach().clone()
+    s1_stats = tr_s1.train_step(_synthetic_batch_stream())
+    assert torch.equal(tr_s1.raw_model.predictor.extra_sensory_type_embed.detach(), ext_before)
+    assert s1_stats["step"] == 1
+    assert s1_stats["clips_this_step"] == 8  # 2 grad_accum * 2 stretches * 2 clips
+    assert s1_stats["loss_pixel_anchor"] is not None
+    assert s1_stats["loss_inverse"] is not None
+
+    # Stage 2 Developmental Joint smoke test + checkpoint save & exact reload!
+    cfg_s2 = load_experiment_config(REPO / "configs" / "stage2_joint.yaml", overrides=tiny_overrides)
+    tr_s2 = Trainer(cfg_s2, device=torch.device("cpu"))
+    stream = _synthetic_batch_stream()
+    stats_step1 = tr_s2.train_step(stream)
+    stats_step2 = tr_s2.train_step(stream)
+    assert stats_step1["norton_ramp"] == 0.0
+    assert stats_step2["norton_ramp"] == 0.5
+    assert stats_step2["loss_lm"] is not None and stats_step2["loss_lm"] > 0.0
+    assert stats_step2["pilot3_reject_overall"] is not None
+
+    ckpt_dir = tr_s2.save_checkpoint(tmp_path)
+    assert (ckpt_dir / "model.safetensors").is_file()
+    assert (ckpt_dir / "trainer_state.pt").is_file()
+    assert (ckpt_dir / "meta.json").is_file()
+
+    # Load into fresh Trainer and confirm weights, step, and LM weight tying are restored!
+    tr_reloaded = Trainer(cfg_s2, device=torch.device("cpu"))
+    restored_step = tr_reloaded.load_checkpoint(ckpt_dir)
+    assert restored_step == 2
+    assert tr_reloaded.raw_model.language is not None
+    assert tr_reloaded.raw_model.language.lm_head.weight is tr_reloaded.raw_model.language.tok_emb.weight
+    for k, v in tr_s2.raw_model.state_dict().items():
+        assert torch.equal(v, tr_reloaded.raw_model.state_dict()[k])
+
+    # Stage 2 uniform causal InfoNCE ablation toggle (norton_use_dustbin: false).
+    nodust_overrides = {
+        **tiny_overrides,
+        "loss": {**tiny_overrides["loss"], "norton_use_dustbin": False, "norton_ramp_end_step": 0},
+    }
+    cfg_nodust = load_experiment_config(REPO / "configs" / "stage2_joint.yaml", overrides=nodust_overrides)
+    tr_nodust = Trainer(cfg_nodust, device=torch.device("cpu"))
+    assert tr_nodust.norton is not None and tr_nodust.norton.use_dustbin is False
+    nodust_stats = tr_nodust.train_step(_synthetic_batch_stream())
+    assert nodust_stats["loss_norton"] is not None and nodust_stats["loss_norton"] > 0.0
+    assert nodust_stats["norton_align_mass"] == pytest.approx(1.0)
+    assert nodust_stats["pilot3_reject_overall"] == pytest.approx(0.0)
+
+    # Tier-scoped staging path resolution in scripts/train.py.
+    from nursery.training.config import DataConfig
+    from scripts.train import resolve_staging_data_overrides
+
+    p10 = resolve_staging_data_overrides(tmp_path, "10%")
+    p25 = resolve_staging_data_overrides(tmp_path, "25%")
+    assert p10["imu_cache_dir"] == p25["imu_cache_dir"] == str(tmp_path / "caches" / "imu_200hz")
+    assert p10["flow_cache_dir"] == p25["flow_cache_dir"] == str(tmp_path / "caches" / "flow_15hz")
+    assert p10["imu_stats_json"] == str(tmp_path / "caches" / "tiers" / "10pct" / "imu_stats.json")
+    assert p25["imu_stats_json"] == str(tmp_path / "caches" / "tiers" / "25pct" / "imu_stats.json")
+    assert p10["tokenizer_json"] == str(tmp_path / "caches" / "tiers" / "10pct" / "bpe_tokenizer.json")
+    assert p25["tokenizer_json"] == str(tmp_path / "caches" / "tiers" / "25pct" / "bpe_tokenizer.json")
+    assert p10["freq_buckets_json"] == str(tmp_path / "caches" / "tiers" / "10pct" / "word_freq_buckets.json")
+    assert p25["freq_buckets_json"] == str(tmp_path / "caches" / "tiers" / "25pct" / "word_freq_buckets.json")
+
+    # Explicit non-empty YAML data paths are preserved when --staging-root fills unset fields.
+    custom_data = DataConfig(tokenizer_json="/custom/tok.json", manifest_path="/custom/manifest.json")
+    partial = resolve_staging_data_overrides(tmp_path, "25%", existing_data=custom_data)
+    assert "tokenizer_json" not in partial
+    assert "manifest_path" not in partial
+    assert partial["imu_stats_json"] == str(tmp_path / "caches" / "tiers" / "25pct" / "imu_stats.json")
+    # Explicit CLI --manifest override still overrides YAML manifest_path.
+    with_cli_manifest = resolve_staging_data_overrides(
+        tmp_path, "25%", manifest_override=Path("/cli/manifest.json"), existing_data=custom_data
+    )
+    assert with_cli_manifest["manifest_path"] == "/cli/manifest.json"
+
+
+def test_grad_checkpointing_matches_uncheckpointed_gradients():
+    torch = pytest.importorskip("torch")
+    from nursery.models.action_encoder import ActionEncoderConfig
+    from nursery.models.language import LanguageEncoderConfig
+    from nursery.models.predictor import PredictorConfig
+    from nursery.models.vision import VisionEncoderConfig
+    from nursery.models.world_learner import EmbodiedWorldLearner, WorldLearnerConfig
+
+    def _build(ckpt: bool) -> EmbodiedWorldLearner:
+        cfg = WorldLearnerConfig(
+            vision=VisionEncoderConfig(
+                embed_dim=64, depth=2, num_heads=4, patch_size=16, proj_dim=64, align_dim=32, grad_checkpointing=ckpt
+            ),
+            action=ActionEncoderConfig(in_channels=9, pred_dim=48, conv_hidden_dim=32, num_tokens=4),
+            predictor=PredictorConfig(vision_dim=64, proj_dim=64, pred_dim=48, depth=2, num_heads=4),
+            language=LanguageEncoderConfig(
+                vocab_size=128, embed_dim=64, depth=2, num_heads=4, align_dim=32, grad_checkpointing=ckpt
+            ),
+        )
+        return EmbodiedWorldLearner(cfg)
+
+    torch.manual_seed(7)
+    m_plain = _build(False)
+    m_ckpt = _build(True)
+    m_ckpt.load_state_dict(m_plain.state_dict())
+
+    batch = next(_synthetic_batch_stream())
+    out_plain = m_plain(batch, generator=torch.Generator().manual_seed(11))
+    loss_plain = out_plain["loss_game1"] + out_plain["loss_game2"] + out_plain["lm_loss"]
+    loss_plain.backward()
+
+    out_ckpt = m_ckpt(batch, generator=torch.Generator().manual_seed(11))
+    loss_ckpt = out_ckpt["loss_game1"] + out_ckpt["loss_game2"] + out_ckpt["lm_loss"]
+    loss_ckpt.backward()
+
+    assert torch.allclose(loss_plain.detach(), loss_ckpt.detach(), atol=1e-6)
+    for (n1, p1), (n2, p2) in zip(m_plain.named_parameters(), m_ckpt.named_parameters()):
+        assert n1 == n2
+        if p1.grad is None:
+            assert p2.grad is None
+        else:
+            assert p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5)
+
+
+def test_loss_config_norton_max_lookback_none_and_trainer_sadl_sigreg_and_bf16():
+    torch = pytest.importorskip("torch")
+    from nursery.training.config import LossConfig
+    from nursery.training.trainer import Trainer
+
+    # 1. LossConfig(norton_max_lookback_sec=None) validates cleanly.
+    lc_none = LossConfig(norton_max_lookback_sec=None)
+    assert lc_none.norton_max_lookback_sec is None
+    cfg_none = load_experiment_config(
+        REPO / "configs" / "stage2_joint.yaml",
+        overrides={"loss": {"norton_max_lookback_sec": None}},
+    )
+    assert cfg_none.loss.norton_max_lookback_sec is None
+
+    tiny_overrides: dict[str, Any] = {
+        "data": {"height": 48, "width": 32, "clips_per_stretch": 2, "frames_per_clip": 3},
+        "model": {
+            "vision_dim": 64,
+            "vision_depth": 2,
+            "vision_heads": 4,
+            "proj_dim": 64,
+            "align_dim": 32,
+            "pred_dim": 48,
+            "pred_depth": 2,
+            "pred_heads": 4,
+            "action_conv_dim": 32,
+            "action_tokens": 4,
+            "vocab_size": 128,
+            "lang_dim": 64,
+            "lang_depth": 2,
+            "lang_heads": 4,
+        },
+        "loss": {
+            "sigreg_num_slices": 32,
+            "norton_max_lookback_sec": None,
+            "norton_ramp_start_step": 0,
+            "norton_ramp_end_step": 0,
+        },
+        "optim": {"precision": "bf16", "warmup_steps": 2, "max_steps": 10},
+        "train": {"target_stretches_per_step": 2, "micro_stretches_per_gpu": 2},
+    }
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def _make_sadl_spy(calls: list[dict[str, Any]], orig_forward: Any) -> Any:
+        def _spy_sadl(h: Any, z: Any, **kwargs: Any) -> dict[str, Any]:
+            calls.append({"h_shape": tuple(h.shape), "z_shape": tuple(z.shape), **kwargs})
+            return orig_forward(h, z, **kwargs)
+
+        return _spy_sadl
+
+    # 2. Trainer passes output_loss + collapse_ref to SADL, and bf16 autocast step runs cleanly.
+    for yaml_name in ("stage1_world_carving.yaml", "stage2_joint.yaml"):
+        cfg = load_experiment_config(REPO / "configs" / yaml_name, overrides=tiny_overrides)
+        tr = Trainer(cfg, device=device)
+        tr.use_bf16 = True  # Exercise bf16 autocast even when running on CPU-only hosts.
+        if cfg.train.stage == "developmental_joint":
+            assert tr.norton is not None and tr.norton.max_lookback_sec is None
+
+        recorded_calls: list[dict[str, Any]] = []
+        tr.sadl.forward = _make_sadl_spy(recorded_calls, tr.sadl.forward)  # type: ignore[method-assign]
+        stats = tr.train_step(_synthetic_batch_stream())
+        assert len(recorded_calls) == 1
+        call_kw = recorded_calls[0]
+        assert call_kw.get("output_loss") is not None
+        assert call_kw.get("collapse_ref") is not None
+        expected_ref = tr.sigreg.collapse_reference(torch.empty(call_kw["z_shape"], device=device))
+        assert torch.allclose(call_kw["collapse_ref"], expected_ref, atol=1e-6)
+
+        assert stats["loss_total"] is not None and stats["grad_norm"] is not None
+        assert stats["loss_sadl"] is not None and stats["loss_sigreg"] is not None
+        if cfg.train.stage == "developmental_joint":
+            assert stats["loss_lm"] is not None and stats["loss_norton"] is not None
