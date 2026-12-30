@@ -282,3 +282,21 @@ def test_validation_stage2_norton_metrics_and_bsz1_cross_stretch_actions(tmp_pat
     assert "loss_norton" in res and math.isfinite(res["loss_norton"])
     assert "norton_align_mass" in res and 0.0 <= res["norton_align_mass"] <= 1.0
     assert "pilot3_reject_overall" in res
+
+    # Regression test: Pilot Check 3 per-bucket dustbin rejection rates MUST be weighted by
+    # per-bucket valid utterance counts (not total batch utterance count n_valid_u!).
+    b_mix, b_rare_only = _synthetic_batches(2, bsz=1)
+    # Batch 0: 2 frequent (0) + 1 rare (2) -> total 3 utterances, only 1 rare!
+    b_mix["utt_freq_bucket"] = torch.tensor([[0, 0, 2]], dtype=torch.long)
+    # Batch 1: 3 rare (2), 0 frequent -> total 3 utterances, all 3 rare!
+    b_rare_only["utt_freq_bucket"] = torch.tensor([[2, 2, 2]], dtype=torch.long)
+
+    r_b0 = evaluate_babyview_validation(loaded, [b_mix], config=ValidationConfig(max_batches=1, use_bf16=False))
+    r_b1 = evaluate_babyview_validation(loaded, [b_rare_only], config=ValidationConfig(max_batches=1, use_bf16=False))
+    r_both = evaluate_babyview_validation(
+        loaded, [b_mix, b_rare_only], config=ValidationConfig(max_batches=2, use_bf16=False)
+    )
+    assert "pilot3_reject_frequent" not in r_b1
+    assert r_both["pilot3_reject_frequent"] == pytest.approx(r_b0["pilot3_reject_frequent"], abs=1e-5)
+    expected_rare = (1.0 * r_b0["pilot3_reject_rare"] + 3.0 * r_b1["pilot3_reject_rare"]) / 4.0
+    assert r_both["pilot3_reject_rare"] == pytest.approx(expected_rare, abs=1e-5)

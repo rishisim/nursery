@@ -432,6 +432,7 @@ def test_eval_vision_cli_stereo_spelke_physics_and_phase_a_cleanup(tmp_path: Pat
             str(h5_path),
             "--physics-dir",
             str(phys_dir),
+            "--no-physics-pad-to-clip-len",
             "--out-dir",
             str(out_dir),
         ]
@@ -442,3 +443,5 @@ def test_eval_vision_cli_stereo_spelke_physics_and_phase_a_cleanup(tmp_path: Pat
     # Checkpoint runs physics + stereo + spelke (3); random_init runs stereo + spelke (2) -> 5 rows.
     assert len(rows) == 5
     assert {r["benchmark"] for r in rows} == {"intuitive_physics", "stereo_depth", "spelke_segmentation"}
+    phys_row = next(r for r in rows if r["benchmark"] == "intuitive_physics")
+    assert phys_row["clip_len"] == 2

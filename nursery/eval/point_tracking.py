@@ -148,7 +148,7 @@ def load_tapvid_dataset(path: Path, *, max_videos: int | None = None) -> list[Po
 
     videos: list[PointTrackingVideo] = []
     if src.is_dir():
-        npz_files = sorted(src.glob("*.npz"))
+        npz_files = sorted(p for p in src.glob("*.npz") if not p.name.startswith("."))
         if not npz_files:
             raise FileNotFoundError("No .npz video files found in TAP-Vid directory")
         for npz_path in npz_files[:max_videos]:

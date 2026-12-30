@@ -94,6 +94,63 @@ def _mkdir_private(path: Path) -> Path:
     return path
 
 
+def _enforce_private_tree(root: Path) -> None:
+    """Ensure ``root`` and all nested dirs/files have strict ``0o700``/``0o600`` permissions."""
+    if not root.exists():
+        return
+    try:
+        os.chmod(root, 0o700 if root.is_dir() else 0o600)
+    except OSError:
+        pass
+    if root.is_dir():
+        for dirpath, dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
+            for dname in dirnames:
+                p = dp / dname
+                if not p.is_symlink():
+                    try:
+                        os.chmod(p, 0o700)
+                    except OSError:
+                        pass
+            for fname in filenames:
+                p = dp / fname
+                if not p.is_symlink():
+                    try:
+                        os.chmod(p, 0o600)
+                    except OSError:
+                        pass
+
+
+def _extract_tar_private_fresh(tar_path: Path, dest_dir: Path) -> None:
+    """Extract regular files from ``tar_path`` into ``dest_dir`` with ``0o700``/``0o600`` and fresh creation mtimes.
+
+    Streaming member bytes into newly created ``0o600`` files (rather than restoring
+    months-old archive ``mtime``s and ``0o755`` modes via ``extractall``) prevents
+    HPC 30-day scratch reapers from immediately purging newly downloaded archives on
+    Night 1 while enforcing path-traversal safety and owner-private modes.
+    """
+    base_resolved = _mkdir_private(dest_dir).resolve()
+    with tarfile.open(tar_path, "r:*") as tf:
+        for member in tf.getmembers():
+            rel = Path(member.name)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe path in tar archive: {member.name!r}")
+            target = (base_resolved / rel).resolve()
+            if target != base_resolved and base_resolved not in target.parents:
+                raise ValueError(f"Tar member escapes destination root: {member.name!r}")
+            if member.isdir():
+                _mkdir_private(target)
+            elif member.isfile():
+                _mkdir_private(target.parent)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with src, os.fdopen(fd, "wb") as dst:
+                    os.fchmod(dst.fileno(), 0o600)
+                    shutil.copyfileobj(src, dst)
+
+
 def _download_file(url: str, dest: Path) -> None:
     _mkdir_private(dest.parent)
     tmp = dest.parent / f".{dest.name}.{os.getpid()}.partial"
@@ -483,6 +540,23 @@ def prepare_nyuv2(root: Path, *, force: bool = False) -> dict[str, Any]:
     return {"status": "built", **meta}
 
 
+def _machine_devbench_tree_valid(bench_dir: Path, expected_manifests: int = 1) -> bool:
+    if not ((bench_dir / "Lexical").is_dir() and (bench_dir / "Grammatical").is_dir()):
+        return False
+    manifests = sorted(p for p in bench_dir.rglob("manifest_*.json") if not p.name.startswith("."))
+    if len(manifests) < max(1, expected_manifests):
+        return False
+    try:
+        first_data = json.loads(manifests[0].read_text(encoding="utf-8"))
+        items = first_data.get("items", [])
+        if not items:
+            return False
+        img_rel = items[0].get("image_positive") or items[0].get("image_0")
+        return bool(img_rel) and (manifests[0].parent / str(img_rel)).is_file()
+    except Exception:
+        return False
+
+
 def prepare_machine_devbench(
     root: Path,
     *,
@@ -493,9 +567,7 @@ def prepare_machine_devbench(
     cached = _read_ready(bench_dir)
     if (
         cached is not None
-        and (bench_dir / "Lexical").is_dir()
-        and (bench_dir / "Grammatical").is_dir()
-        and any(bench_dir.rglob("manifest_*.json"))
+        and _machine_devbench_tree_valid(bench_dir, int(cached.get("n_manifests", 1)))
         and not force
     ):
         return {"status": "reused", **cached}
@@ -507,18 +579,16 @@ def prepare_machine_devbench(
 
     if (
         local_source is not None
-        and (local_source / "Lexical").is_dir()
-        and (local_source / "Grammatical").is_dir()
-        and any(local_source.rglob("manifest_*.json"))
+        and _machine_devbench_tree_valid(local_source, 1)
     ):
         for sub in ("Lexical", "Grammatical"):
             shutil.copytree(local_source / sub, bench_dir / sub)
+        _enforce_private_tree(bench_dir)
     else:
         tar_tmp = bench_dir / "_MachineDevBench.tar"
         try:
             _download_file(MACHINE_DEVBENCH_URL, tar_tmp)
-            with tarfile.open(tar_tmp) as tf:
-                tf.extractall(bench_dir, filter="data")
+            _extract_tar_private_fresh(tar_tmp, bench_dir)
             wrapped = bench_dir / "MachineDevBench"
             if wrapped.is_dir():
                 for child in list(wrapped.iterdir()):
@@ -530,9 +600,9 @@ def prepare_machine_devbench(
         finally:
             tar_tmp.unlink(missing_ok=True)
 
-    manifests = sorted(bench_dir.rglob("manifest_*.json"))
-    if not manifests:
-        raise RuntimeError("No Machine-DevBench manifest_*.json files found after staging")
+    manifests = sorted(p for p in bench_dir.rglob("manifest_*.json") if not p.name.startswith("."))
+    if not manifests or not _machine_devbench_tree_valid(bench_dir, len(manifests)):
+        raise RuntimeError("No valid Machine-DevBench manifest_*.json + image files found after staging")
     meta = _write_ready(
         bench_dir,
         {"benchmark": "machine_devbench", "data_root": str(bench_dir), "n_manifests": len(manifests)},
@@ -554,7 +624,7 @@ def convert_zorro_sentences_dir(sentences_dir: Path, out_dir: Path) -> dict[str,
     """Convert raw Zorro ``sentences/babyberta/*.txt`` (alternating bad/good lines) to per-task JSONLs."""
     _mkdir_private(out_dir)
     by_task: dict[str, list[dict[str, str]]] = {}
-    for txt in sorted(sentences_dir.glob("*.txt")):
+    for txt in sorted(p for p in sentences_dir.glob("*.txt") if not p.name.startswith(".")):
         task = _zorro_bucket(txt.stem)
         if task is None:
             continue
@@ -627,8 +697,7 @@ def prepare_ltswap(root: Path, *, force: bool = False) -> dict[str, Any]:
     tar_tmp = bench_dir / "_LTSwap.tar"
     try:
         _download_file(LTSWAP_URL, tar_tmp)
-        with tarfile.open(tar_tmp) as tf:
-            tf.extractall(bench_dir, filter="data")
+        _extract_tar_private_fresh(tar_tmp, bench_dir)
         if not bv_dir.is_dir():
             subdirs = [p for p in bench_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
             if len(subdirs) == 1 and (subdirs[0] / "babyview").is_dir():

@@ -418,13 +418,22 @@ def evaluate_babyview_validation(
                 total_norton_utts += n_valid_u
                 _add_weighted("loss_norton", float(norton_out["loss"].float().item()), utt_w)
                 _add_weighted("norton_align_mass", float(norton_out["mean_align_mass"].float().item()), utt_w)
-                for b_key, out_key in (
-                    ("pilot3_reject_overall", "dustbin_reject_rate_overall"),
-                    ("pilot3_reject_frequent", "dustbin_reject_rate_frequent"),
-                    ("pilot3_reject_medium", "dustbin_reject_rate_medium"),
-                    ("pilot3_reject_rare", "dustbin_reject_rate_rare"),
+                _add_weighted(
+                    "pilot3_reject_overall",
+                    float(norton_out["dustbin_reject_rate_overall"].float().item()),
+                    utt_w,
+                )
+                for b_key, out_key, cnt_key in (
+                    ("pilot3_reject_frequent", "dustbin_reject_rate_frequent", "n_valid_utts_frequent"),
+                    ("pilot3_reject_medium", "dustbin_reject_rate_medium", "n_valid_utts_medium"),
+                    ("pilot3_reject_rare", "dustbin_reject_rate_rare", "n_valid_utts_rare"),
                 ):
-                    _add_weighted(b_key, float(norton_out[out_key].float().item()), utt_w)
+                    b_cnt = (
+                        float(norton_out[cnt_key].item())
+                        if cnt_key in norton_out
+                        else utt_w
+                    )
+                    _add_weighted(b_key, float(norton_out[out_key].float().item()), b_cnt)
 
         # Action counterfactual check (reusing h_past and z_target).
         ps = loaded.config.model.patch_size

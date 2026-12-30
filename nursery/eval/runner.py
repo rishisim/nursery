@@ -128,7 +128,7 @@ def _opt_path(raw: str | None) -> Path | None:
 
 
 def _dir_has_npy(path: Path | None) -> bool:
-    return path is not None and path.is_dir() and any(path.glob("*.npy"))
+    return path is not None and path.is_dir() and any(not p.name.startswith(".") for p in path.glob("*.npy"))
 
 
 def _resolve_babyview_paths(eval_cfg: EvalConfig, ckpt_cfg: ExperimentConfig) -> dict[str, Path | None]:
@@ -915,6 +915,11 @@ def run_language_evaluation(
             resolved_device = str(loaded_s2.device)
             tok_path = _resolve_stage2_tokenizer_path(eval_cfg, loaded_s2.config)
             tokenizer = load_bpe_tokenizer(tok_path)
+            if tokenizer.get_vocab_size() > language.config.vocab_size:
+                raise ValueError(
+                    f"Tokenizer vocab_size ({tokenizer.get_vocab_size()}) exceeds "
+                    f"checkpoint language vocab_size ({language.config.vocab_size})."
+                )
 
             def _record_s2(res: dict[str, Any]) -> None:
                 row = {"run": r_name, "checkpoint_name": ckpt_path.name, **res}

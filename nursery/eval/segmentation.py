@@ -15,12 +15,12 @@ by BabyZWM, V-JEPA 2, and DINOv3 on SpelkeBench (``spelke_bench.h5``):
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -76,9 +76,44 @@ def _bucket_from_key(key: str) -> str:
     return m.group(0).lower() if m else "other"
 
 
+def _resize_mask_nearest(mask_hw: np.ndarray, out_res: int) -> np.ndarray:
+    """Nearest-neighbor resize of a 2D binary mask to ``(out_res, out_res)`` (zero cv2 dependency)."""
+    t = torch.from_numpy(np.ascontiguousarray(mask_hw > 0, dtype=np.float32))[None, None]
+    up = F.interpolate(t, size=(out_res, out_res), mode="nearest")[0, 0]
+    return np.ascontiguousarray(up.numpy() > 0.5, dtype=bool)
+
+
+def _interior_distance_map(binary_u8: np.ndarray) -> np.ndarray:
+    """Compute interior boundary distance via OpenCV L2 when available, else exact 4-connected BFS."""
+    try:
+        import cv2  # type: ignore
+
+        return cv2.distanceTransform(binary_u8, cv2.DIST_L2, 5)
+    except ImportError:
+        h, w = binary_u8.shape
+        dist = np.full((h, w), -1, dtype=np.int32)
+        q: deque[tuple[int, int]] = deque()
+        for r in range(h):
+            for c in range(w):
+                if binary_u8[r, c] == 0:
+                    dist[r, c] = 0
+                    q.append((r, c))
+                elif r == 0 or r == h - 1 or c == 0 or c == w - 1:
+                    dist[r, c] = 1
+                    q.append((r, c))
+        while q:
+            r, c = q.popleft()
+            nxt = dist[r, c] + 1
+            for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+                if 0 <= nr < h and 0 <= nc < w and dist[nr, nc] < 0:
+                    dist[nr, nc] = nxt
+                    q.append((nr, nc))
+        return np.maximum(dist, 0).astype(np.float32)
+
+
 def safe_central_point_xy(mask_hw: np.ndarray, *, erosion_kernel: int = 5) -> tuple[float, float]:
-    """Pick an interior ``(x, y)`` seed point inside a binary mask (zero scipy dependency)."""
-    binary = (np.asarray(mask_hw) > 0).astype(np.uint8)
+    """Pick an interior ``(x, y)`` seed point inside a binary mask (zero scipy/cv2 hard dependency)."""
+    binary = np.ascontiguousarray(np.asarray(mask_hw) > 0, dtype=np.uint8)
     ys, xs = np.nonzero(binary)
     if xs.size == 0:
         return 0.0, 0.0
@@ -88,10 +123,13 @@ def safe_central_point_xy(mask_hw: np.ndarray, *, erosion_kernel: int = 5) -> tu
     if 0 <= yc < h and 0 <= xc < w and binary[yc, xc] > 0:
         return float(xc), float(yc)
 
-    kernel = np.ones((erosion_kernel, erosion_kernel), dtype=np.uint8)
-    eroded = cv2.erode(binary, kernel, iterations=1)
+    mask_t = torch.from_numpy(binary.astype(np.float32))[None, None]
+    eroded_t = -F.max_pool2d(
+        -mask_t, kernel_size=erosion_kernel, stride=1, padding=erosion_kernel // 2
+    )
+    eroded = np.ascontiguousarray((eroded_t[0, 0].numpy() > 0.5), dtype=np.uint8)
     used = eroded if int(eroded.sum()) > 0 else binary
-    dist = cv2.distanceTransform(used, cv2.DIST_L2, 5)
+    dist = _interior_distance_map(used)
     y_best, x_best = np.unravel_index(int(np.argmax(dist)), dist.shape)
     return float(x_best), float(y_best)
 
@@ -114,11 +152,7 @@ def _prepare_spelke_entry(
 
     seg_h, seg_w = segs.shape[1], segs.shape[2]
     if seg_h != out_res or seg_w != out_res:
-        resized = [
-            cv2.resize((s > 0).astype(np.uint8), (out_res, out_res), interpolation=cv2.INTER_NEAREST) > 0
-            for s in segs
-        ]
-        segs_bool = np.stack(resized, axis=0)
+        segs_bool = np.stack([_resize_mask_nearest(s, out_res) for s in segs], axis=0)
     else:
         segs_bool = np.ascontiguousarray(segs > 0, dtype=bool)
 
@@ -157,7 +191,7 @@ def load_spelke_bench_dataset(
         if h5_cand.is_file():
             src = h5_cand
         else:
-            npz_files = sorted(src.glob("*.npz"))
+            npz_files = sorted(p for p in src.glob("*.npz") if not p.name.startswith("."))
             if not npz_files:
                 raise FileNotFoundError("No spelke_bench.h5 or .npz files found in SpelkeBench directory")
             for p in npz_files:
@@ -208,7 +242,7 @@ def segment_from_patch_features(
     cos = F.cosine_similarity(seed_feat.unsqueeze(0), flat, dim=-1).reshape(h_p, w_p)
     mask_grid = (cos > float(tau)).cpu().numpy()
     cc_mask = connected_component_at_seed(mask_grid, qrow, qcol)
-    return cv2.resize(cc_mask, (out_res, out_res), interpolation=cv2.INTER_NEAREST) > 0
+    return _resize_mask_nearest(cc_mask, out_res)
 
 
 def compute_spelke_image_metrics(pred_segments: np.ndarray, gt_segments: np.ndarray) -> dict[str, float]:

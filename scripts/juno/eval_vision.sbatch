@@ -124,6 +124,15 @@ fi
 if [[ -n "${TRACKING_ENCODING_MODE:-}" ]]; then
     CMD+=(--tracking-encoding-mode "${TRACKING_ENCODING_MODE}")
 fi
+if [[ -n "${TRACKING_QUERY_MODE:-}" ]]; then
+    CMD+=(--tracking-query-mode "${TRACKING_QUERY_MODE}")
+fi
+if [[ -n "${TRACKING_HEIGHT:-}" ]]; then
+    CMD+=(--tracking-height "${TRACKING_HEIGHT}")
+fi
+if [[ -n "${TRACKING_WIDTH:-}" ]]; then
+    CMD+=(--tracking-width "${TRACKING_WIDTH}")
+fi
 if [[ -n "${DENSE_DEPTH_MANIFEST:-}" ]]; then
     CMD+=(--dense-depth-manifest "${DENSE_DEPTH_MANIFEST}")
 fi
@@ -133,11 +142,19 @@ fi
 if [[ -n "${STEREO_DEPTH_PATH:-}" ]]; then
     CMD+=(--stereo-depth-path "${STEREO_DEPTH_PATH}")
 fi
+if [[ -n "${STEREO_ENCODING_MODE:-}" ]]; then
+    CMD+=(--stereo-encoding-mode "${STEREO_ENCODING_MODE}")
+fi
 if [[ -n "${SPELKE_PATH:-}" ]]; then
     CMD+=(--spelke-path "${SPELKE_PATH}")
 fi
 if [[ -n "${PHYSICS_DIR:-}" ]]; then
     CMD+=(--physics-dir "${PHYSICS_DIR}")
+fi
+if [[ "${PHYSICS_PAD_TO_CLIP_LEN:-}" == "0" ]]; then
+    CMD+=(--no-physics-pad-to-clip-len)
+elif [[ "${PHYSICS_PAD_TO_CLIP_LEN:-}" == "1" ]]; then
+    CMD+=(--physics-pad-to-clip-len)
 fi
 if [[ -n "${SEED:-}" ]]; then
     CMD+=(--seed "${SEED}")

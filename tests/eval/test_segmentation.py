@@ -181,3 +181,19 @@ def test_evaluate_spelke_segmentation_exact_recovery_and_single_forward_pass(tmp
     )
     assert 0.0 <= res_ckpt["miou"] <= 1.0
     assert 0.0 <= res_ckpt["ar"] <= 1.0
+
+
+def test_safe_central_point_nonconvex_mask_without_cv2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify non-convex C-ring centroid fallback lands inside the mask even when cv2 is absent."""
+    import sys
+    from nursery.eval.segmentation import safe_central_point_xy
+
+    # Build a hollow 32x32 ring: mean (15.5, 15.5) sits in the empty center hole!
+    ring = np.zeros((32, 32), dtype=np.uint8)
+    ring[4:28, 4:28] = 1
+    ring[10:22, 10:22] = 0
+    assert ring[16, 16] == 0
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    cx, cy = safe_central_point_xy(ring)
+    assert ring[int(cy), int(cx)] == 1

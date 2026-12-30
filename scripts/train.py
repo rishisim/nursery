@@ -244,6 +244,15 @@ def main(argv: list[str] | None = None) -> int:
                 f"tokenizer_json={cfg.data.tokenizer_json!r} not found. "
                 f"Run scripts/build_caches.py --prefix-tier {cfg.data.prefix_tier} first."
             )
+        if (
+            dataset.tokenizer is not None
+            and cfg.model.language_enabled
+            and dataset.tokenizer.get_vocab_size() > cfg.model.vocab_size
+        ):
+            raise ValueError(
+                f"Tokenizer vocab_size ({dataset.tokenizer.get_vocab_size()}) exceeds "
+                f"model.vocab_size ({cfg.model.vocab_size})."
+            )
 
         batch_sampler = _ResumableEpochBatchSampler(
             len(dataset),

@@ -54,6 +54,21 @@ ZORRO_TASKS: tuple[str, ...] = (
     "case_subjective_pronoun",
     "local_attractor",
 )
+ZORRO_PARADIGM_TO_TASK: dict[str, str] = {
+    "agreement_subject_verb-": "subject_verb_agreement",
+    "agreement_determiner_noun-": "determiner_noun_agreement",
+    "anaphor_agreement-": "anaphor_agreement",
+    "argument_structure-": "argument_structure",
+    "binding-": "binding",
+    "case-": "case_subjective_pronoun",
+    "ellipsis-": "ellipsis",
+    "filler-gap-": "filler_gap",
+    "irregular-": "irregular_forms",
+    "island-effects-": "island_effects",
+    "local_attractor-": "local_attractor",
+    "npi_licensing-": "npi_licensing",
+    "quantifiers-": "quantifiers",
+}
 
 LTSWAP_TASK_TYPES: tuple[str, ...] = ("wordswap", "visual", "agrswap", "inflswap")
 LTSWAP_NUM_BINS: int = 11  # [0,1), [1,2), [2,4), ..., [512, inf)
@@ -378,7 +393,12 @@ def evaluate_machine_devbench(
                     tb = str(item["caption_b"])
                     img_paths.extend([p0, p1])
                     texts.extend([ta, tb])
-                    cluster = str(item.get("pair_id") or item.get("phenomenon") or f"{task_name}_{idx}")
+                    cluster = str(
+                        item.get("seq")
+                        or item.get("pair_id")
+                        or item.get("phenomenon")
+                        or f"{task_name}_{idx}"
+                    )
                     fbin = str(item.get("freq_bin", "unknown"))
                     style_trials.append(
                         {
@@ -559,6 +579,15 @@ def score_causal_lm_sentences(
     return [score_map[s] for s in sentences]
 
 
+def _zorro_task_from_stem(stem: str) -> str:
+    matches = [
+        (len(prefix), task)
+        for prefix, task in ZORRO_PARADIGM_TO_TASK.items()
+        if stem.startswith(prefix)
+    ]
+    return max(matches)[1] if matches else stem
+
+
 def _load_zorro_pairs(data_dir: Path, *, max_pairs_per_task: int | None = None) -> dict[str, list[tuple[str, str]]]:
     tasks_out: dict[str, list[tuple[str, str]]] = {}
     for task in ZORRO_TASKS:
@@ -575,8 +604,9 @@ def _load_zorro_pairs(data_dir: Path, *, max_pairs_per_task: int | None = None) 
     if tasks_out:
         return tasks_out
 
-    # Also support raw phueb/Zorro sentences/babyberta/*.txt alternating (bad, good) lines.
-    txt_files = sorted(data_dir.glob("*.txt"))
+    # Also support raw phueb/Zorro sentences/babyberta/*.txt alternating (bad, good) lines,
+    # grouping the 23 paradigm files into the canonical 13 Zorro grammatical phenomena.
+    txt_files = sorted(p for p in data_dir.glob("*.txt") if not p.name.startswith("."))
     for txt in txt_files:
         lines = [
             ln.strip().replace(" .", ".").replace(" ?", "?")
@@ -584,10 +614,12 @@ def _load_zorro_pairs(data_dir: Path, *, max_pairs_per_task: int | None = None) 
             if ln.strip()
         ]
         pairs = [(lines[i + 1], lines[i]) for i in range(0, len(lines) - 1, 2)]
-        if max_pairs_per_task is not None:
-            pairs = pairs[:max_pairs_per_task]
         if pairs:
-            tasks_out[txt.stem] = pairs
+            task_key = _zorro_task_from_stem(txt.stem)
+            tasks_out.setdefault(task_key, []).extend(pairs)
+    if max_pairs_per_task is not None:
+        for task_key in list(tasks_out):
+            tasks_out[task_key] = tasks_out[task_key][:max_pairs_per_task]
     return tasks_out
 
 
@@ -610,10 +642,11 @@ def evaluate_zorro(
     if not tasks_map:
         raise ValueError("No Zorro task files found in data_dir")
 
+    ordered_tasks = sorted(tasks_map)
     language.eval()
     all_sents: list[str] = []
-    for pairs in tasks_map.values():
-        for good, bad in pairs:
+    for task_name in ordered_tasks:
+        for good, bad in tasks_map[task_name]:
             all_sents.extend([good, bad])
 
     ll_list = score_causal_lm_sentences(
@@ -631,7 +664,7 @@ def evaluate_zorro(
     all_credits: list[float] = []
     all_clusters: list[str] = []
     all_weights: list[float] = []
-    for task_name in sorted(tasks_map):
+    for task_name in ordered_tasks:
         pairs = tasks_map[task_name]
         pair_w = 1.0 / float(len(pairs))
         t_creds: list[float] = []
@@ -672,13 +705,21 @@ def evaluate_zorro(
     return result
 
 
+def _is_char_word_match(sent: str, idx: int, word: str) -> bool:
+    end = idx + len(word)
+    if idx < 0 or end > len(sent) or sent[idx:end].lower() != word.lower():
+        return False
+    left_ok = idx == 0 or not sent[idx - 1].isalnum()
+    right_ok = end == len(sent) or not sent[end].isalnum()
+    return left_ok and right_ok
+
+
 def _swap_ltswap_words(w1: str, ig1: int, g1: str, w2: str, ig2: int, g2: str) -> tuple[str, str]:
     """Swap ``(w1, w2)`` between ``(g1, g2)`` matching ``egobabyvlm/evaluation/text/ltswap.py``."""
-    if 0 <= ig1 and ig1 + len(w1) <= len(g1) and 0 <= ig2 and ig2 + len(w2) <= len(g2):
-        if g1[ig1 : ig1 + len(w1)].lower() == w1.lower() and g2[ig2 : ig2 + len(w2)].lower() == w2.lower():
-            gg1 = g1[:ig1] + w2 + g1[ig1 + len(w1) :]
-            gg2 = g2[:ig2] + w1 + g2[ig2 + len(w2) :]
-            return (gg1[0].upper() + gg1[1:] if gg1 else gg1), (gg2[0].upper() + gg2[1:] if gg2 else gg2)
+    if _is_char_word_match(g1, ig1, w1) and _is_char_word_match(g2, ig2, w2):
+        gg1 = g1[:ig1] + w2 + g1[ig1 + len(w1) :]
+        gg2 = g2[:ig2] + w1 + g2[ig2 + len(w2) :]
+        return (gg1[0].upper() + gg1[1:] if gg1 else gg1), (gg2[0].upper() + gg2[1:] if gg2 else gg2)
 
     p1 = g1.split(" ")
     p2 = g2.split(" ")
@@ -736,7 +777,7 @@ def _discover_ltswap_files(data_dir: Path, task_types: Sequence[str]) -> dict[st
     for tt in task_types:
         pat = patterns.get(tt, f"{tt}_pairs.txt")
         if "*" in pat:
-            matches = sorted(p for p in base.glob(pat) if p.is_file())
+            matches = sorted(p for p in base.glob(pat) if p.is_file() and not p.name.startswith("."))
             if matches:
                 found[tt] = matches
         else:
@@ -811,6 +852,7 @@ def evaluate_ltswap(
 
     for tt, items in sorted(parsed_by_task.items()):
         cell_credits: dict[tuple[int, str], list[float]] = defaultdict(list)
+        paired_cell_credits: dict[tuple[int, str], list[float]] = defaultdict(list)
         t_credits: list[float] = []
         t_clusters: list[str] = []
         bins_seen: set[int] = set()
@@ -819,9 +861,13 @@ def evaluate_ltswap(
         for idx, it in enumerate(items):
             ll_g1, ll_g2, ll_gg1, ll_gg2 = ll_list[cursor : cursor + 4]
             cursor += 4
-            cred = choice_credit(ll_g1 + ll_g2, ll_gg1 + ll_gg2)
+            # Official EgoBabyVLM LT-Swap protocol: score (g1 > b1) and (g2 > b2) as two
+            # separate minimal-pair comparisons so rare-vs-frequent unigram bias is preserved.
+            cred = 0.5 * (choice_credit(ll_g1, ll_gg1) + choice_credit(ll_g2, ll_gg2))
+            paired_cred = choice_credit(ll_g1 + ll_g2, ll_gg1 + ll_gg2)
             b_idx, sub = int(it["bin"]), str(it["subtask"])
             cell_credits[(b_idx, sub)].append(cred)
+            paired_cell_credits[(b_idx, sub)].append(paired_cred)
             bins_seen.add(b_idx)
             subs_seen.add(sub)
             t_credits.append(cred)
@@ -829,6 +875,7 @@ def evaluate_ltswap(
 
         # Bin-then-subtask macro average (preserving true 0.0 accuracy cells when count > 0!).
         bin_means: list[float] = []
+        paired_bin_means: list[float] = []
         active_subs_per_bin: dict[int, int] = {}
         for b_idx in sorted(bins_seen):
             sub_vals = [
@@ -836,13 +883,22 @@ def evaluate_ltswap(
                 for sub in sorted(subs_seen)
                 if cell_credits.get((b_idx, sub))
             ]
+            paired_sub_vals = [
+                sum(paired_cell_credits[(b_idx, sub)]) / float(len(paired_cell_credits[(b_idx, sub)]))
+                for sub in sorted(subs_seen)
+                if paired_cell_credits.get((b_idx, sub))
+            ]
             if sub_vals:
                 bin_means.append(sum(sub_vals) / float(len(sub_vals)))
+                paired_bin_means.append(sum(paired_sub_vals) / float(len(paired_sub_vals)))
                 active_subs_per_bin[b_idx] = len(sub_vals)
 
         t_acc = sum(bin_means) / float(len(bin_means)) if bin_means else 0.0
+        t_paired_acc = sum(paired_bin_means) / float(len(paired_bin_means)) if paired_bin_means else 0.0
         key_name = "vp_swap_acc" if tt == "visual" else f"{tt}_acc"
+        paired_key_name = "vp_swap_paired_acc" if tt == "visual" else f"{tt}_paired_acc"
         result[key_name] = round(t_acc, 6)
+        result[paired_key_name] = round(t_paired_acc, 6)
         result[f"{tt}_micro_acc"] = round(sum(t_credits) / float(len(t_credits)), 6)
         result[f"{tt}_n_pairs"] = len(t_credits)
         task_macro_accs.append(t_acc)

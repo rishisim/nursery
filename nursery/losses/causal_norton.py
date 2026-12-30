@@ -216,6 +216,9 @@ class CausalNortonLoss(nn.Module):
                     "tau": torch.tensor(0.0, device=device),
                     "mean_align_mass": torch.tensor(0.0, device=device),
                     "n_valid_utts": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_frequent": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_medium": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_rare": torch.tensor(0, device=device, dtype=torch.long),
                     "dustbin_reject_rate_overall": torch.tensor(float("nan"), device=device),
                     "dustbin_reject_rate_frequent": torch.tensor(float("nan"), device=device),
                     "dustbin_reject_rate_medium": torch.tensor(float("nan"), device=device),
@@ -237,6 +240,9 @@ class CausalNortonLoss(nn.Module):
                     "tau": tau,
                     "mean_align_mass": torch.tensor(0.0, device=device),
                     "n_valid_utts": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_frequent": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_medium": torch.tensor(0, device=device, dtype=torch.long),
+                    "n_valid_utts_rare": torch.tensor(0, device=device, dtype=torch.long),
                     "dustbin_reject_rate_overall": torch.tensor(float("nan"), device=device),
                     "dustbin_reject_rate_frequent": torch.tensor(float("nan"), device=device),
                     "dustbin_reject_rate_medium": torch.tensor(float("nan"), device=device),
@@ -359,23 +365,34 @@ class CausalNortonLoss(nn.Module):
             # Pilot Check 3: Dustbin rejection rates split by word-frequency bucket.
             dustbin_cat = torch.cat(dustbin_probs_all, dim=0)
             reject_overall = dustbin_cat.mean()
+            b_cat = torch.cat(buckets_all, dim=0) if buckets_all else None
 
-            def _bucket_rate(bucket_id: int) -> Tensor:
-                if not buckets_all:
-                    return torch.tensor(float("nan"), device=device)
-                b_cat = torch.cat(buckets_all, dim=0)
+            def _bucket_stats(bucket_id: int) -> tuple[Tensor, Tensor]:
+                if b_cat is None:
+                    return (
+                        torch.tensor(float("nan"), device=device),
+                        torch.tensor(0, device=device, dtype=torch.long),
+                    )
                 sel = b_cat == bucket_id
-                if not sel.any():
-                    return torch.tensor(float("nan"), device=device)
-                return dustbin_cat[sel].mean()
+                cnt = sel.sum().to(dtype=torch.long)
+                if int(cnt.item()) == 0:
+                    return torch.tensor(float("nan"), device=device), cnt
+                return dustbin_cat[sel].mean(), cnt
+
+            rate_freq, cnt_freq = _bucket_stats(FREQ_BUCKET_FREQUENT)
+            rate_med, cnt_med = _bucket_stats(FREQ_BUCKET_MEDIUM)
+            rate_rare, cnt_rare = _bucket_stats(FREQ_BUCKET_RARE)
 
             return {
                 "loss": loss,
                 "tau": tau,
                 "mean_align_mass": total_align_mass / float(max(total_valid_utts, 1)),
                 "n_valid_utts": torch.tensor(total_valid_utts, device=device, dtype=torch.long),
+                "n_valid_utts_frequent": cnt_freq,
+                "n_valid_utts_medium": cnt_med,
+                "n_valid_utts_rare": cnt_rare,
                 "dustbin_reject_rate_overall": reject_overall,
-                "dustbin_reject_rate_frequent": _bucket_rate(FREQ_BUCKET_FREQUENT),
-                "dustbin_reject_rate_medium": _bucket_rate(FREQ_BUCKET_MEDIUM),
-                "dustbin_reject_rate_rare": _bucket_rate(FREQ_BUCKET_RARE),
+                "dustbin_reject_rate_frequent": rate_freq,
+                "dustbin_reject_rate_medium": rate_med,
+                "dustbin_reject_rate_rare": rate_rare,
             }

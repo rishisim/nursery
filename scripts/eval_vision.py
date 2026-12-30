@@ -79,6 +79,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         choices=("multi_frame", "pair_in_context", "single_frame", "both", "all"),
     )
+    parser.add_argument(
+        "--tracking-query-mode",
+        type=str,
+        default=None,
+        choices=("first", "adjacent", "both"),
+    )
+    parser.add_argument("--tracking-height", type=int, default=None)
+    parser.add_argument("--tracking-width", type=int, default=None)
     parser.add_argument("--dense-depth-manifest", type=Path, default=None)
     parser.add_argument("--rel-depth-manifest", type=Path, default=None)
     parser.add_argument("--stereo-depth-path", type=Path, default=None)
@@ -90,6 +98,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--spelke-path", type=Path, default=None)
     parser.add_argument("--physics-dir", type=Path, default=None)
+    parser.add_argument(
+        "--physics-pad-to-clip-len",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Pad 2-frame Intuitive Physics transitions [f2..f2, f3] to K frames (or --no-physics-pad-to-clip-len for K=2).",
+    )
     return parser
 
 
@@ -136,6 +150,12 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["point_tracking"]["dataset_path"] = str(args.tapvid_path)
     if args.tracking_encoding_mode is not None:
         overrides["point_tracking"]["encoding_mode"] = args.tracking_encoding_mode
+    if args.tracking_query_mode is not None:
+        overrides["point_tracking"]["query_mode"] = args.tracking_query_mode
+    if args.tracking_height is not None:
+        overrides["point_tracking"]["height"] = args.tracking_height
+    if args.tracking_width is not None:
+        overrides["point_tracking"]["width"] = args.tracking_width
     if args.dense_depth_manifest is not None:
         overrides["depth"]["dense_manifest"] = str(args.dense_depth_manifest)
     if args.rel_depth_manifest is not None:
@@ -148,6 +168,8 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["segmentation"]["dataset_path"] = str(args.spelke_path)
     if args.physics_dir is not None:
         overrides["physics"]["dataset_dir"] = str(args.physics_dir)
+    if args.physics_pad_to_clip_len is not None:
+        overrides["physics"]["pad_to_clip_len"] = bool(args.physics_pad_to_clip_len)
     return overrides
 
 

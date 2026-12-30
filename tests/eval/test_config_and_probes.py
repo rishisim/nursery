@@ -167,6 +167,7 @@ def test_sanitize_error_summary_scrubs_paths_and_recording_ids() -> None:
 
 def test_eval_suite_strict_one_way_imports_and_zero_forbidden_deps() -> None:
     forbidden_roots = {"scipy", "sklearn", "datasets", "timm"}
+    forbidden_top_level = {"cv2", "h5py"}
     layer_rank = {
         "config": 0,
         "probes": 0,
@@ -189,6 +190,16 @@ def test_eval_suite_strict_one_way_imports_and_zero_forbidden_deps() -> None:
     for py_file in targets:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         src_mod = py_file.stem if py_file.parent == eval_dir else None
+        for top_node in tree.body:
+            if isinstance(top_node, ast.Import):
+                for alias in top_node.names:
+                    assert alias.name.split(".")[0] not in forbidden_top_level, (
+                        f"Eager top-level optional import {alias.name} forbidden in {py_file.name}"
+                    )
+            elif isinstance(top_node, ast.ImportFrom) and top_node.module:
+                assert top_node.module.split(".")[0] not in forbidden_top_level, (
+                    f"Eager top-level optional import {top_node.module} forbidden in {py_file.name}"
+                )
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -327,3 +338,42 @@ def test_prepare_eval_benchmarks_matlab_v5_parser_and_zorro_converter(tmp_path: 
     rec = json.loads((out_z / "subject_verb_agreement.json").read_text(encoding="utf-8").strip())
     assert rec["sentence_good"] == "the dogs run."
     assert rec["sentence_bad"] == "the dogs runs."
+
+    # Tar extraction enforces 0o700/0o600 permissions, fresh mtimes (never backdated >30d), and blocks "../".
+    import io
+    import stat
+    import tarfile
+    import time
+
+    tar_p = tmp_path / "stale_perms.tar"
+    old_mtime = 1_500_000_000
+    with tarfile.open(tar_p, "w") as tf:
+        d_info = tarfile.TarInfo("sub")
+        d_info.type = tarfile.DIRTYPE
+        d_info.mode = 0o755
+        d_info.mtime = old_mtime
+        tf.addfile(d_info)
+
+        payload = b"hello benchmark\n"
+        f_info = tarfile.TarInfo("sub/item.txt")
+        f_info.size = len(payload)
+        f_info.mode = 0o755
+        f_info.mtime = old_mtime
+        tf.addfile(f_info, io.BytesIO(payload))
+
+    ext_dir = tmp_path / "extracted_fresh"
+    now = time.time()
+    prep._extract_tar_private_fresh(tar_p, ext_dir)
+    out_file = ext_dir / "sub" / "item.txt"
+    assert out_file.read_bytes() == b"hello benchmark\n"
+    assert stat.S_IMODE((ext_dir / "sub").stat().st_mode) == 0o700
+    assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+    assert out_file.stat().st_mtime >= now - 5.0
+
+    bad_tar = tmp_path / "traversal.tar"
+    with tarfile.open(bad_tar, "w") as tf:
+        evil = tarfile.TarInfo("../escape.txt")
+        evil.size = 1
+        tf.addfile(evil, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="Unsafe path"):
+        prep._extract_tar_private_fresh(bad_tar, tmp_path / "bad_dest")

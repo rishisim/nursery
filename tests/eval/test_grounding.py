@@ -241,18 +241,27 @@ def test_stage2_unplugged_checkpoint_norton_scale_and_grounding_suite(tmp_path: 
     assert res_tie["lexical_acc"] == pytest.approx(0.5, abs=1e-6)
     assert res_tie["grammatical_acc"] == pytest.approx(0.5, abs=1e-6)
 
-    # Test raw phueb/Zorro .txt alternating (sentence_bad, sentence_good) line order!
+    # Test raw phueb/Zorro .txt alternating (sentence_bad, sentence_good) line order,
+    # 23 -> 13 canonical phenomenon grouping, and hidden dotfile filtering!
     raw_zorro = tmp_path / "zorro_raw_txt"
     raw_zorro.mkdir()
-    # Line 0 = BAD ("zzzzzzzzzz"), Line 1 = GOOD ("the"). Even untrained or trained, let's check exact pairing:
-    (raw_zorro / "agreement_subject_verb-test.txt").write_text(
+    (raw_zorro / "agreement_subject_verb-a.txt").write_text(
         "bad line first .\ngood line second .\n",
         encoding="utf-8",
     )
+    (raw_zorro / "agreement_subject_verb-b.txt").write_text(
+        "bad question ?\ngood question ?\n",
+        encoding="utf-8",
+    )
+    (raw_zorro / ".hidden_junk.txt").write_text("corrupt\n", encoding="utf-8")
     from nursery.eval.grounding import _load_zorro_pairs
 
     parsed_raw = _load_zorro_pairs(raw_zorro)
-    assert parsed_raw["agreement_subject_verb-test"] == [("good line second.", "bad line first.")]
+    assert list(parsed_raw.keys()) == ["subject_verb_agreement"]
+    assert parsed_raw["subject_verb_agreement"] == [
+        ("good line second.", "bad line first."),
+        ("good question?", "bad question?"),
+    ]
 
     res_z = evaluate_zorro(
         loaded_s2,
@@ -343,3 +352,102 @@ def test_stage2_unplugged_checkpoint_norton_scale_and_grounding_suite(tmp_path: 
     assert res_imb["zorro_acc"] == pytest.approx(0.5, abs=1e-6)
     assert res_imb["zorro_acc_ci95_lo"] <= res_imb["zorro_acc"] + 1e-6
     assert res_imb["zorro_acc"] <= res_imb["zorro_acc_ci95_hi"] + 1e-6
+
+
+def test_zorro_non_alphabetical_task_order_and_ltswap_separate_pair_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression tests for Zorro ZORRO_TASKS-vs-sorted cursor alignment and official LT-Swap separate-pair scoring."""
+    ckpt, tok_path = _tiny_stage2_ckpt_and_tokenizer(tmp_path)
+    loaded_s2, language = load_unplugged_stage2_checkpoint(ckpt, device="cpu")
+    from nursery.data.tokenizer import load_bpe_tokenizer
+    import nursery.eval.grounding as grounding_mod
+
+    tok = load_bpe_tokenizer(tok_path)
+
+    # 1. Zorro order regression: in ZORRO_TASKS, subject_verb_agreement (#10) precedes
+    # case_subjective_pronoun (#11) and local_attractor (#12), whereas alphabetically
+    # case_subjective_pronoun < local_attractor < subject_verb_agreement!
+    z_dir = tmp_path / "zorro_order_reg"
+    z_dir.mkdir()
+    (z_dir / "subject_verb_agreement.json").write_text(
+        "\n".join(
+            json.dumps({"sentence_good": f"sv_lose_{i}", "sentence_bad": f"sv_win_{i}"})
+            for i in range(10)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (z_dir / "case_subjective_pronoun.json").write_text(
+        "\n".join(
+            json.dumps({"sentence_good": f"case_win_{i}", "sentence_bad": f"case_lose_{i}"})
+            for i in range(2)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (z_dir / "local_attractor.json").write_text(
+        "\n".join(
+            json.dumps({"sentence_good": f"la_win_{i}", "sentence_bad": f"la_lose_{i}"})
+            for i in range(4)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    def _oracle_scores(_lang, _tok, sentences, **_kwargs) -> list[float]:
+        out = []
+        for s in sentences:
+            if "_win_" in s:
+                out.append(-1.0)
+            elif "_lose_" in s:
+                out.append(-10.0)
+            else:
+                out.append(-5.0)
+        return out
+
+    monkeypatch.setattr(grounding_mod, "score_causal_lm_sentences", _oracle_scores)
+    res_z = evaluate_zorro(
+        loaded_s2,
+        language,
+        tok,
+        z_dir,
+        config=ZorroConfig(bootstrap_resamples=50, use_bf16=False),
+    )
+    assert res_z["zorro_case_subjective_pronoun_acc"] == pytest.approx(1.0, abs=1e-6)
+    assert res_z["zorro_local_attractor_acc"] == pytest.approx(1.0, abs=1e-6)
+    assert res_z["zorro_subject_verb_agreement_acc"] == pytest.approx(0.0, abs=1e-6)
+    assert res_z["zorro_acc"] == pytest.approx(2.0 / 3.0, abs=1e-6)
+    assert res_z["zorro_micro_acc"] == pytest.approx(6.0 / 16.0, abs=1e-6)
+
+    # 2. LT-Swap official separate-pair vs paired-sum scoring under strong rare-vs-frequent unigram bias:
+    # g1="The rare dog sleeps." (-10.0) < gg1="The rare cat sleeps." (-5.0) -> 0.0
+    # g2="The common cat purrs." (-2.0) > gg2="The common dog purrs." (-9.0) -> 1.0
+    # Official EgoBabyVLM separate-pair score MUST be 0.5 * (0 + 1) = 0.50 (while paired sum -12 > -14 = 1.00).
+    lt_dir = tmp_path / "ltswap_bias"
+    lt_dir.mkdir()
+    (lt_dir / "wordswap_pairs.txt").write_text(
+        "1|NOUN|dog|-|-|The rare dog sleeps.|2|cat|-|-|The common cat purrs.|2\n",
+        encoding="utf-8",
+    )
+    lt_table = {
+        "The rare dog sleeps.": -10.0,
+        "The rare cat sleeps.": -5.0,
+        "The common cat purrs.": -2.0,
+        "The common dog purrs.": -9.0,
+    }
+    monkeypatch.setattr(
+        grounding_mod,
+        "score_causal_lm_sentences",
+        lambda _l, _t, sents, **_kw: [lt_table[s] for s in sents],
+    )
+    res_lt = evaluate_ltswap(
+        loaded_s2,
+        language,
+        tok,
+        lt_dir,
+        config=LTSwapConfig(task_types=("wordswap",), bootstrap_resamples=0, use_bf16=False),
+    )
+    assert res_lt["wordswap_acc"] == pytest.approx(0.5, abs=1e-6)
+    assert res_lt["ltswap_macro_acc"] == pytest.approx(0.5, abs=1e-6)
+    assert res_lt["wordswap_paired_acc"] == pytest.approx(1.0, abs=1e-6)
