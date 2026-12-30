@@ -322,3 +322,24 @@ def test_stage2_unplugged_checkpoint_norton_scale_and_grounding_suite(tmp_path: 
         ]
     )
     assert rc_err == 1
+
+    # Regression test for imbalanced Zorro task counts (10:1 ratio where macro != micro):
+    # zorro_acc_ci95 MUST bracket the macro zorro_acc, NEVER the unweighted micro average!
+    imb_zorro = tmp_path / "zorro_imbalanced"
+    imb_zorro.mkdir()
+    # Task 1: 2 pairs where good > bad (or vice versa consistently); Task 2: 40 pairs of the reverse pair!
+    pair_a = {"sentence_good": "the blue dog runs fast.", "sentence_bad": "zzzzzzzz qqqqqqqq xxxxxxxx."}
+    pair_b = {"sentence_good": "zzzzzzzz qqqqqqqq xxxxxxxx.", "sentence_bad": "the blue dog runs fast."}
+    (imb_zorro / "binding.json").write_text("\n".join(json.dumps(pair_a) for _ in range(2)) + "\n", encoding="utf-8")
+    (imb_zorro / "ellipsis.json").write_text("\n".join(json.dumps(pair_b) for _ in range(40)) + "\n", encoding="utf-8")
+    res_imb = evaluate_zorro(
+        loaded_s2,
+        language,
+        tok,
+        imb_zorro,
+        config=ZorroConfig(bootstrap_resamples=200, use_bf16=False),
+    )
+    # One task is 1.0 and the other is 0.0 (or both 0.5) -> macro MUST be 0.5, whereas micro is ~0.048 or ~0.952!
+    assert res_imb["zorro_acc"] == pytest.approx(0.5, abs=1e-6)
+    assert res_imb["zorro_acc_ci95_lo"] <= res_imb["zorro_acc"] + 1e-6
+    assert res_imb["zorro_acc"] <= res_imb["zorro_acc_ci95_hi"] + 1e-6

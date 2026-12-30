@@ -78,7 +78,7 @@ segmentation:
   feat_res: 512
   out_res: 256
   feature_norm: "layernorm"
-  bipartition_taus: [0.2, 0.3, 0.4, 0.5]
+  bipartition_taus: [0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
   primary_tau: 0.2
   batch_size: 16
   max_images: null

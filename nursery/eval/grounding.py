@@ -268,6 +268,48 @@ def _aggregate_machine_devbench_records(records: Sequence[dict[str, Any]]) -> di
     }
 
 
+def _machine_devbench_macro_weights(records: Sequence[dict[str, Any]]) -> dict[str, list[float]]:
+    """Compute exact per-record macro weights matching ``_aggregate_machine_devbench_records``."""
+    by_task: dict[str, list[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        by_task[str(rec["task_name"])].append(idx)
+
+    task_w = [0.0] * len(records)
+    lex_tasks = [t for t in by_task if t.startswith("lex_")]
+    gram_tasks = [t for t in by_task if not t.startswith("lex_")]
+
+    for t in lex_tasks:
+        bins: dict[str, list[int]] = defaultdict(list)
+        for i in by_task[t]:
+            bins[_merge_freq_bin(str(records[i]["freq_bin"]))].append(i)
+        n_bins = float(len(bins))
+        for b_idxs in bins.values():
+            w = 1.0 / (n_bins * float(len(b_idxs)))
+            for i in b_idxs:
+                task_w[i] = w
+
+    for t in gram_tasks:
+        idxs = by_task[t]
+        w = 1.0 / float(len(idxs))
+        for i in idxs:
+            task_w[i] = w
+
+    n_types = float((1 if lex_tasks else 0) + (1 if gram_tasks else 0))
+    overall_w = [0.0] * len(records)
+    lex_w: list[float] = []
+    gram_w: list[float] = []
+    for i, rec in enumerate(records):
+        if str(rec["task_name"]).startswith("lex_"):
+            tw = task_w[i] / float(len(lex_tasks))
+            lex_w.append(tw)
+            overall_w[i] = tw / n_types
+        else:
+            tw = task_w[i] / float(len(gram_tasks))
+            gram_w.append(tw)
+            overall_w[i] = tw / n_types
+    return {"overall": overall_w, "lexical": lex_w, "grammatical": gram_w}
+
+
 @torch.no_grad()
 def evaluate_machine_devbench(
     loaded: LoadedCheckpoint,
@@ -435,24 +477,35 @@ def evaluate_machine_devbench(
             result[f"{style}_grammatical_acc"] = round(s_agg["grammatical"], 6)
 
     if cfg.bootstrap_resamples > 0:
+        w_map = _machine_devbench_macro_weights(all_records)
         credits = [float(r["credit"]) for r in all_records]
         clusters = [str(r["cluster"]) for r in all_records]
         lo, hi = clustered_bootstrap_ci(
-            credits, cluster_ids=clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+            credits,
+            cluster_ids=clusters,
+            weights=w_map["overall"],
+            n_resamples=cfg.bootstrap_resamples,
+            seed=cfg.seed,
         )
         result["overall_acc_ci95_lo"], result["overall_acc_ci95_hi"] = round(lo, 6), round(hi, 6)
         lex_pairs = [(float(r["credit"]), str(r["cluster"])) for r in all_records if str(r["task_name"]).startswith("lex_")]
         if lex_pairs:
             llo, lhi = clustered_bootstrap_ci(
-                [v for v, _ in lex_pairs], cluster_ids=[c for _, c in lex_pairs],
-                n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 1,
+                [v for v, _ in lex_pairs],
+                cluster_ids=[c for _, c in lex_pairs],
+                weights=w_map["lexical"],
+                n_resamples=cfg.bootstrap_resamples,
+                seed=cfg.seed + 1,
             )
             result["lexical_acc_ci95_lo"], result["lexical_acc_ci95_hi"] = round(llo, 6), round(lhi, 6)
         gram_pairs = [(float(r["credit"]), str(r["cluster"])) for r in all_records if str(r["task_name"]).startswith("gram_")]
         if gram_pairs:
             glo, ghi = clustered_bootstrap_ci(
-                [v for v, _ in gram_pairs], cluster_ids=[c for _, c in gram_pairs],
-                n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 2,
+                [v for v, _ in gram_pairs],
+                cluster_ids=[c for _, c in gram_pairs],
+                weights=w_map["grammatical"],
+                n_resamples=cfg.bootstrap_resamples,
+                seed=cfg.seed + 2,
             )
             result["grammatical_acc_ci95_lo"], result["grammatical_acc_ci95_hi"] = round(glo, 6), round(ghi, 6)
 
@@ -577,8 +630,10 @@ def evaluate_zorro(
     task_accs: dict[str, float] = {}
     all_credits: list[float] = []
     all_clusters: list[str] = []
+    all_weights: list[float] = []
     for task_name in sorted(tasks_map):
         pairs = tasks_map[task_name]
+        pair_w = 1.0 / float(len(pairs))
         t_creds: list[float] = []
         for idx, _ in enumerate(pairs):
             ll_good = ll_list[cursor]
@@ -588,6 +643,7 @@ def evaluate_zorro(
             t_creds.append(cred)
             all_credits.append(cred)
             all_clusters.append(f"{task_name}_{idx // 10}")
+            all_weights.append(pair_w)
         task_accs[task_name] = sum(t_creds) / float(len(t_creds))
 
     macro_acc = sum(task_accs.values()) / float(len(task_accs))
@@ -606,7 +662,11 @@ def evaluate_zorro(
 
     if cfg.bootstrap_resamples > 0:
         lo, hi = clustered_bootstrap_ci(
-            all_credits, cluster_ids=all_clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+            all_credits,
+            cluster_ids=all_clusters,
+            weights=all_weights,
+            n_resamples=cfg.bootstrap_resamples,
+            seed=cfg.seed,
         )
         result["zorro_acc_ci95_lo"], result["zorro_acc_ci95_hi"] = round(lo, 6), round(hi, 6)
     return result
@@ -769,6 +829,7 @@ def evaluate_ltswap(
 
         # Bin-then-subtask macro average (preserving true 0.0 accuracy cells when count > 0!).
         bin_means: list[float] = []
+        active_subs_per_bin: dict[int, int] = {}
         for b_idx in sorted(bins_seen):
             sub_vals = [
                 sum(cell_credits[(b_idx, sub)]) / float(len(cell_credits[(b_idx, sub)]))
@@ -777,6 +838,7 @@ def evaluate_ltswap(
             ]
             if sub_vals:
                 bin_means.append(sum(sub_vals) / float(len(sub_vals)))
+                active_subs_per_bin[b_idx] = len(sub_vals)
 
         t_acc = sum(bin_means) / float(len(bin_means)) if bin_means else 0.0
         key_name = "vp_swap_acc" if tt == "visual" else f"{tt}_acc"
@@ -786,9 +848,23 @@ def evaluate_ltswap(
         task_macro_accs.append(t_acc)
         total_pairs += len(t_credits)
 
-        if cfg.bootstrap_resamples > 0:
+        if cfg.bootstrap_resamples > 0 and active_subs_per_bin:
+            n_active_bins = float(len(active_subs_per_bin))
+            t_weights = [
+                1.0
+                / (
+                    n_active_bins
+                    * float(active_subs_per_bin[int(it["bin"])])
+                    * float(len(cell_credits[(int(it["bin"]), str(it["subtask"]))]))
+                )
+                for it in items
+            ]
             lo, hi = clustered_bootstrap_ci(
-                t_credits, cluster_ids=t_clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+                t_credits,
+                cluster_ids=t_clusters,
+                weights=t_weights,
+                n_resamples=cfg.bootstrap_resamples,
+                seed=cfg.seed,
             )
             result[f"{key_name}_ci95_lo"], result[f"{key_name}_ci95_hi"] = round(lo, 6), round(hi, 6)
 

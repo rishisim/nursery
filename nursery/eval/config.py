@@ -16,7 +16,7 @@ from nursery.data.stretch_dataset import (
 )
 
 DEFAULT_RIDGE_LAMBDAS: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
-DEFAULT_SPELKE_TAUS: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5)
+DEFAULT_SPELKE_TAUS: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
 DEFAULT_PHYSICS_SEEDS: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 6, 7)
 DEFAULT_MDB_STYLES: tuple[str, ...] = ("realistic", "cartoon")
 

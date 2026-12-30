@@ -39,7 +39,7 @@ from nursery.eval.probes import (
     linear_sum_assignment_min,
 )
 
-DEFAULT_SPELKE_TAUS: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5)
+DEFAULT_SPELKE_TAUS: tuple[float, ...] = (0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
 _BUCKET_RE = re.compile(r"^[a-zA-Z]+")
 
 
