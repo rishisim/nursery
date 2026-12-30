@@ -329,8 +329,14 @@ def evaluate_spelke_segmentation(
     buckets = [_bucket_from_key(item.name) for item in selected]
     total_segments = sum(int(item.segments.shape[0]) for item in selected)
 
+    # Also evaluate per-image spatial-mean-centered features (zero extra ViT pass) to factor out
+    # per-image illumination/scene common-mode offsets when SIGReg isotropy is applied across batch B.
+    centered_feats = all_feats - all_feats.mean(dim=(1, 2), keepdim=True)
+    centered_per_tau: dict[float, list[dict[str, float]]] = {t: [] for t in cfg.bipartition_taus}
+
     for idx, item in enumerate(selected):
         fmap = all_feats[idx]
+        cfmap = centered_feats[idx]
         for tau in taus:
             preds = np.stack(
                 [
@@ -345,6 +351,20 @@ def evaluate_spelke_segmentation(
                 axis=0,
             )
             per_tau_metrics[tau].append(compute_spelke_image_metrics(preds, item.segments))
+        for tau in cfg.bipartition_taus:
+            cpreds = np.stack(
+                [
+                    segment_from_patch_features(
+                        cfmap,
+                        (float(c[0]), float(c[1])),
+                        out_res=cfg.out_res,
+                        tau=tau,
+                    )
+                    for c in item.centroids_xy
+                ],
+                axis=0,
+            )
+            centered_per_tau[tau].append(compute_spelke_image_metrics(cpreds, item.segments))
 
     n_img = float(len(selected))
     tau_means: dict[float, dict[str, float]] = {
@@ -354,9 +374,18 @@ def evaluate_spelke_segmentation(
         }
         for tau, mlist in per_tau_metrics.items()
     }
+    centered_tau_means: dict[float, dict[str, float]] = {
+        tau: {
+            k: sum(m[k] for m in mlist) / n_img
+            for k in ("miou", "ap", "ar")
+        }
+        for tau, mlist in centered_per_tau.items()
+    }
     best_tau = max(cfg.bipartition_taus, key=lambda t: tau_means[t]["miou"])
+    centered_best_tau = max(cfg.bipartition_taus, key=lambda t: centered_tau_means[t]["miou"])
     prim = tau_means[cfg.primary_tau]
     best = tau_means[best_tau]
+    cbest = centered_tau_means[centered_best_tau]
 
     result: dict[str, Any] = {
         "benchmark": "spelke_segmentation",
@@ -376,6 +405,10 @@ def evaluate_spelke_segmentation(
         "best_miou": round(best["miou"], 6),
         "best_ap": round(best["ap"], 6),
         "best_ar": round(best["ar"], 6),
+        "centered_best_tau": centered_best_tau,
+        "centered_best_miou": round(cbest["miou"], 6),
+        "centered_best_ap": round(cbest["ap"], 6),
+        "centered_best_ar": round(cbest["ar"], 6),
     }
 
     for tau in cfg.bipartition_taus:

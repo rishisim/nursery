@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from torch import Tensor
 from torch.utils.data import DataLoader
 
 from nursery.data.stretch_dataset import (
@@ -40,6 +41,7 @@ from nursery.eval.checkpoints import (
     load_checkpoint,
     load_huggingface_vit_backbone,
     load_unplugged_stage2_checkpoint,
+    preprocess_rgb_frames,
 )
 from nursery.eval.config import EvalConfig
 from nursery.eval.depth import (
@@ -57,9 +59,12 @@ from nursery.eval.depth import (
 from nursery.eval.grounding import (
     LTSwapConfig,
     MachineDevBenchConfig,
+    StitchBridgeConfig,
     ZorroConfig,
+    collect_calibration_images_from_batches,
     evaluate_ltswap,
     evaluate_machine_devbench,
+    evaluate_stitched_machine_devbench,
     evaluate_zorro,
 )
 from nursery.eval.physics import (
@@ -73,7 +78,12 @@ from nursery.eval.point_tracking import (
     evaluate_point_tracking,
     load_tapvid_dataset,
 )
-from nursery.eval.probes import atomic_write_csv, atomic_write_jsonl, atomic_write_text
+from nursery.eval.probes import (
+    atomic_write_csv,
+    atomic_write_jsonl,
+    atomic_write_text,
+    load_rgb_image,
+)
 from nursery.eval.segmentation import (
     SpelkeBenchConfig,
     evaluate_spelke_segmentation,
@@ -356,6 +366,12 @@ def format_summary_line(row: dict[str, Any]) -> str:
             f"{header} | overall={row.get('overall_acc')} "
             f"[{row.get('overall_acc_ci95_lo')},{row.get('overall_acc_ci95_hi')}] "
             f"lex={row.get('lexical_acc')} gram={row.get('grammatical_acc')}"
+        )
+    if bench == "model_stitching":
+        return (
+            f"{header} | stitch={row.get('source_run')}->{row.get('target_run')} "
+            f"overall={row.get('overall_acc')} lex={row.get('lexical_acc')} gram={row.get('grammatical_acc')} "
+            f"val_cos={row.get('stitch_calib_val_cos')} n_cal={row.get('stitch_n_calib_images')}"
         )
     if bench == "zorro":
         return (
@@ -861,6 +877,69 @@ def run_vision_evaluation(
     return all_rows
 
 
+def _load_stitch_calibration_images(
+    eval_cfg: EvalConfig,
+    ref_ckpt_cfg: ExperimentConfig,
+    *,
+    common_val_ids: Sequence[str] | None,
+    ref_imu: Path | None,
+    ref_flow: Path | None,
+    ref_audio: Path | None,
+) -> Tensor:
+    """Load unlabeled calibration frames for Rung 4 linear stitching (zero benchmark leakage)."""
+    gr, bv = eval_cfg.grounding, eval_cfg.babyview
+    mdb_resolved = Path(gr.machine_devbench_dir).resolve()
+    if gr.stitch_calib_dir:
+        cal_root = Path(gr.stitch_calib_dir).resolve()
+        if (
+            cal_root == mdb_resolved
+            or mdb_resolved in cal_root.parents
+            or cal_root in mdb_resolved.parents
+        ):
+            raise ValueError(
+                "stitch_calib_dir must not overlap machine_devbench_dir (benchmark leakage prohibited)."
+            )
+        if not cal_root.is_dir():
+            raise FileNotFoundError("stitch_calib_dir directory not found")
+        exts = {".png", ".jpg", ".jpeg", ".webp"}
+        img_files = sorted(
+            p
+            for p in cal_root.rglob("*")
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in exts
+        )[: gr.stitch_max_calib_images]
+        if not img_files:
+            raise ValueError("stitch_calib_dir contained 0 calibration image files")
+        ps = ref_ckpt_cfg.model.patch_size
+        return torch.stack(
+            [
+                preprocess_rgb_frames(load_rgb_image(p), height=gr.height, width=gr.width, patch_size=ps)[0]
+                for p in img_files
+            ],
+            dim=0,
+        )
+
+    if bv.enabled:
+        cal_loader, _, _ = build_babyview_val_loader(
+            eval_cfg,
+            ref_ckpt_cfg,
+            allowed_recording_ids=common_val_ids,
+            fallback_imu_dir=ref_imu,
+            fallback_flow_dir=ref_flow,
+            fallback_audio_dir=ref_audio,
+        )
+        try:
+            return collect_calibration_images_from_batches(
+                cal_loader, max_images=gr.stitch_max_calib_images
+            )
+        finally:
+            del cal_loader
+
+    raise ValueError(
+        "Model stitching requires unlabeled calibration frames via --babyview-staging-root "
+        "or --stitch-calib-dir (never Machine-DevBench)."
+    )
+
+
 def run_language_evaluation(
     eval_cfg: EvalConfig,
     checkpoints: Sequence[Path],
@@ -884,6 +963,24 @@ def run_language_evaluation(
         for p in ckpt_paths
     ]
     common_val_ids, ref_imu, ref_flow, ref_audio = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
+    stitch_sources = (
+        _discover_unique_checkpoints(
+            [Path(p) for p in gr.stitch_source_checkpoints],
+            all_checkpoints=False,
+        )
+        if gr.stitch_source_checkpoints
+        else []
+    )
+    stitch_calib_imgs: Tensor | None = None
+    if gr.stitching_enabled:
+        stitch_calib_imgs = _load_stitch_calibration_images(
+            eval_cfg,
+            ckpt_metas[0],
+            common_val_ids=common_val_ids,
+            ref_imu=ref_imu,
+            ref_flow=ref_flow,
+            ref_audio=ref_audio,
+        )
 
     all_rows: list[dict[str, Any]] = []
     targets_summary: list[dict[str, str]] = []
@@ -949,25 +1046,80 @@ def run_language_evaluation(
                 print(format_summary_line(row), flush=True)
 
             if gr.machine_devbench_enabled:
+                mdb_cfg = MachineDevBenchConfig(
+                    height=gr.height,
+                    width=gr.width,
+                    styles=gr.styles,
+                    lse_temp=gr.lse_temp,
+                    batch_size=gr.batch_size,
+                    max_trials_per_task=gr.max_trials_per_task,
+                    bootstrap_resamples=gr.bootstrap_resamples,
+                    seed=rt.seed,
+                    use_bf16=eval_cfg.use_bf16,
+                )
                 _record_s2(
                     evaluate_machine_devbench(
                         loaded_s2,
                         language,
                         tokenizer,
                         Path(gr.machine_devbench_dir),
-                        config=MachineDevBenchConfig(
-                            height=gr.height,
-                            width=gr.width,
-                            styles=gr.styles,
-                            lse_temp=gr.lse_temp,
-                            batch_size=gr.batch_size,
-                            max_trials_per_task=gr.max_trials_per_task,
-                            bootstrap_resamples=gr.bootstrap_resamples,
-                            seed=rt.seed,
-                            use_bf16=eval_cfg.use_bf16,
-                        ),
+                        config=mdb_cfg,
                     )
                 )
+                if gr.stitching_enabled and stitch_calib_imgs is not None:
+                    stitch_cfg = StitchBridgeConfig(
+                        max_calib_images=gr.stitch_max_calib_images,
+                        batch_size=gr.batch_size,
+                        seed=rt.seed,
+                        use_bf16=eval_cfg.use_bf16,
+                    )
+                    for src_path in stitch_sources:
+                        src_name = run_label(src_path)
+                        src_loaded = load_checkpoint(src_path, device=rt.device, vision_only=True)
+                        try:
+                            _record_s2(
+                                evaluate_stitched_machine_devbench(
+                                    src_loaded,
+                                    loaded_s2,
+                                    language,
+                                    tokenizer,
+                                    stitch_calib_imgs,
+                                    Path(gr.machine_devbench_dir),
+                                    source_label=src_name,
+                                    target_label=r_name,
+                                    mdb_config=mdb_cfg,
+                                    stitch_config=stitch_cfg,
+                                ),
+                                _run=f"{src_name}__into__{r_name}",
+                                _ckpt=ckpt_path.name,
+                            )
+                        finally:
+                            del src_loaded
+                            _clear_memory(dev_type)
+                    if gr.stitch_include_random_source:
+                        rand_loaded = build_random_vision_baseline(
+                            loaded_s2.config, seed=rt.seed, device=rt.device
+                        )
+                        try:
+                            _record_s2(
+                                evaluate_stitched_machine_devbench(
+                                    rand_loaded,
+                                    loaded_s2,
+                                    language,
+                                    tokenizer,
+                                    stitch_calib_imgs,
+                                    Path(gr.machine_devbench_dir),
+                                    source_label="random_init",
+                                    target_label=r_name,
+                                    mdb_config=mdb_cfg,
+                                    stitch_config=stitch_cfg,
+                                ),
+                                _run=f"random_init__into__{r_name}",
+                                _ckpt=ckpt_path.name,
+                            )
+                        finally:
+                            del rand_loaded
+                            _clear_memory(dev_type)
 
             if gr.zorro_enabled:
                 _record_s2(

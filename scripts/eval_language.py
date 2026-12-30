@@ -55,6 +55,26 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--zorro-dir", type=Path, default=None)
     parser.add_argument("--ltswap-dir", type=Path, default=None)
     parser.add_argument("--tokenizer-json", type=Path, default=None)
+    parser.add_argument(
+        "--stitch-source-checkpoint",
+        type=Path,
+        action="append",
+        default=[],
+        help="Source Vision checkpoint dir/run root to stitch into each target Language Head (repeatable).",
+    )
+    parser.add_argument(
+        "--stitch-include-random",
+        action="store_true",
+        default=None,
+        help="Also stitch a Step-0 randomly initialized Vision Encoder into each target Language Head.",
+    )
+    parser.add_argument(
+        "--stitch-calib-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of unlabeled calibration images (disjoint from Machine-DevBench).",
+    )
+    parser.add_argument("--stitch-max-calib-images", type=int, default=None)
     return parser
 
 
@@ -88,6 +108,16 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["grounding"]["ltswap_dir"] = str(args.ltswap_dir)
     if args.tokenizer_json is not None:
         overrides["grounding"]["tokenizer_json"] = str(args.tokenizer_json)
+    if args.stitch_source_checkpoint:
+        overrides["grounding"]["stitch_source_checkpoints"] = [
+            str(p) for p in args.stitch_source_checkpoint
+        ]
+    if args.stitch_include_random:
+        overrides["grounding"]["stitch_include_random_source"] = True
+    if args.stitch_calib_dir is not None:
+        overrides["grounding"]["stitch_calib_dir"] = str(args.stitch_calib_dir)
+    if args.stitch_max_calib_images is not None:
+        overrides["grounding"]["stitch_max_calib_images"] = int(args.stitch_max_calib_images)
     return overrides
 
 

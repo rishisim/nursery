@@ -71,6 +71,30 @@ ZORRO_PARADIGM_TO_TASK: dict[str, str] = {
 
 LTSWAP_TASK_TYPES: tuple[str, ...] = ("wordswap", "visual", "agrswap", "inflswap")
 LTSWAP_NUM_BINS: int = 11  # [0,1), [1,2), [2,4), ..., [512, inf)
+DEFAULT_STITCH_LAMBDAS: tuple[float, ...] = (1e-6, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
+
+
+@dataclass(frozen=True)
+class StitchBridgeConfig:
+    """Configuration for unlabeled Rung 4 (Q5) linear model-stitching calibration."""
+
+    max_calib_images: int = 512
+    ridge_lambdas: tuple[float, ...] = DEFAULT_STITCH_LAMBDAS
+    val_fraction: float = 0.15
+    batch_size: int = 32
+    seed: int = 0
+    use_bf16: bool = True
+
+
+@dataclass(frozen=True)
+class StitchBridgeFit:
+    """Fitted linear model-stitching bridge ``B`` mapping source ``pooled_h`` -> target ``align`` space."""
+
+    bridge: Tensor  # (D_src, D_align) float32 on CPU
+    best_lambda: float
+    n_calib_images: int
+    calib_val_cos: float
+    calib_train_cos: float
 
 
 @dataclass(frozen=True)
@@ -927,3 +951,226 @@ def evaluate_ltswap(
     result["n_pairs"] = total_pairs
     result["ltswap_macro_acc"] = round(sum(task_macro_accs) / float(len(task_macro_accs)), 6)
     return result
+
+
+def collect_calibration_images_from_batches(
+    batches: Sequence[dict[str, Any]] | Any,
+    *,
+    max_images: int = 512,
+) -> Tensor:
+    """Extract up to ``max_images`` unlabeled RGB frames ``(N, 3, H, W)`` from stretch batches.
+
+    Samples middle frames across clips in each stretch so stitched linear bridges
+    are calibrated strictly on unlabeled video frames (zero benchmark label leakage).
+    """
+    if max_images <= 0:
+        raise ValueError(f"max_images must be > 0, got {max_images}")
+    collected: list[Tensor] = []
+    count = 0
+    for batch in batches:
+        frames = batch.get("frames") if isinstance(batch, dict) else None
+        if not isinstance(frames, Tensor):
+            continue
+        if frames.ndim == 6:
+            # (B, M, K, 3, H, W) -> take middle frame K // 2 of each clip -> (B*M, 3, H, W)
+            bsz, m_clips, k_frames, ch, height, width = frames.shape
+            mid = frames[:, :, k_frames // 2].reshape(bsz * m_clips, ch, height, width)
+        elif frames.ndim == 5:
+            # (N_clips, K, 3, H, W)
+            n_clips, k_frames, ch, height, width = frames.shape
+            mid = frames[:, k_frames // 2].reshape(n_clips, ch, height, width)
+        elif frames.ndim == 4:
+            mid = frames
+        else:
+            raise ValueError(f"Expected 4D-6D frames tensor in calibration batch, got {tuple(frames.shape)}")
+
+        take = min(max_images - count, int(mid.shape[0]))
+        if take > 0:
+            collected.append(mid[:take].detach().float().cpu())
+            count += take
+        if count >= max_images:
+            break
+
+    if not collected:
+        raise ValueError("Calibration batches yielded 0 frames for linear model stitching.")
+    return torch.cat(collected, dim=0)
+
+
+@torch.no_grad()
+def _extract_stitch_calibration_features(
+    loaded: LoadedCheckpoint,
+    calib_images: Tensor,
+    *,
+    as_target_align: bool,
+    batch_size: int,
+    use_bf16: bool,
+) -> Tensor:
+    device = loaded.device
+    device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    amp_enabled = use_bf16 and device.type == "cuda"
+    ps = loaded.patch_size
+    _, _, height, width = calib_images.shape
+    if height % ps != 0 or width % ps != 0:
+        target_h = max(ps, (height // ps) * ps)
+        target_w = max(ps, (width // ps) * ps)
+        images = F.interpolate(calib_images.float(), size=(target_h, target_w), mode="bilinear", align_corners=False)
+    else:
+        images = calib_images.float()
+
+    loaded.vision.eval()
+    align_proj = getattr(loaded.vision, "align_proj", None) if as_target_align else None
+    chunks: list[Tensor] = []
+    step = max(1, int(batch_size))
+    for start in range(0, int(images.shape[0]), step):
+        chunk = images[start : start + step].to(device=device, non_blocking=True)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            enc = loaded.vision.encode_image_zero_shot(chunk)
+            pooled_h = enc["h"].float().mean(dim=1)
+            if as_target_align:
+                if isinstance(align_proj, torch.nn.Module):
+                    out_vec = align_proj(pooled_h).float()
+                elif "clip_embed" in enc:
+                    out_vec = enc["clip_embed"].float()
+                else:
+                    out_vec = pooled_h
+            else:
+                out_vec = pooled_h
+        chunks.append(out_vec.cpu())
+    return torch.cat(chunks, dim=0)
+
+
+def _solve_homogeneous_ridge(x: Tensor, y: Tensor, lam: float) -> Tensor:
+    """Solve ``argmin_B ||X B - Y||_F^2 + lam * ||B||_F^2`` in float64."""
+    x64 = x.to(dtype=torch.float64)
+    y64 = y.to(dtype=torch.float64)
+    d_in = int(x64.shape[1])
+    gram = x64.T @ x64
+    rhs = x64.T @ y64
+    reg = gram + float(lam) * torch.eye(d_in, dtype=torch.float64, device=gram.device)
+    try:
+        sol = torch.linalg.solve(reg, rhs)
+    except RuntimeError:
+        sol = torch.linalg.lstsq(reg, rhs).solution
+    return sol.to(dtype=torch.float32)
+
+
+def _mean_aligned_cosine(pred: Tensor, target: Tensor) -> float:
+    p_n = F.normalize(pred.float(), dim=-1, eps=1e-8)
+    t_n = F.normalize(target.float(), dim=-1, eps=1e-8)
+    return float((p_n * t_n).sum(dim=-1).mean().item())
+
+
+@torch.no_grad()
+def fit_linear_stitch_bridge(
+    source_loaded: LoadedCheckpoint,
+    target_loaded: LoadedCheckpoint,
+    calib_images: Tensor,
+    *,
+    config: StitchBridgeConfig | None = None,
+) -> StitchBridgeFit:
+    """Fit a zero-bias linear model-stitching bridge ``B`` on unlabeled calibration images.
+
+    Maps ``source_loaded.vision`` pooled ``H`` features into ``target_loaded.vision``'s
+    alignment projection space without touching any ``Machine-DevBench`` images or labels.
+    """
+    if source_loaded.learner is not None or target_loaded.learner is not None:
+        raise ValueError("Unplugged model stitching requires vision-only loading (learner must be None).")
+    if calib_images.ndim != 4 or int(calib_images.shape[1]) != 3 or int(calib_images.shape[0]) < 1:
+        raise ValueError(
+            f"calib_images must have shape (N >= 1, 3, H, W), got {tuple(calib_images.shape)}"
+        )
+    cfg = config or StitchBridgeConfig()
+    if not cfg.ridge_lambdas or any(float(lam) <= 0.0 for lam in cfg.ridge_lambdas):
+        raise ValueError("StitchBridgeConfig.ridge_lambdas must be a non-empty sequence of positive floats")
+    if not (0.0 <= cfg.val_fraction < 1.0):
+        raise ValueError(f"StitchBridgeConfig.val_fraction must be in [0, 1), got {cfg.val_fraction}")
+
+    selected = calib_images[: cfg.max_calib_images] if cfg.max_calib_images > 0 else calib_images
+    x_all = _extract_stitch_calibration_features(
+        source_loaded,
+        selected,
+        as_target_align=False,
+        batch_size=cfg.batch_size,
+        use_bf16=cfg.use_bf16,
+    )
+    y_all = _extract_stitch_calibration_features(
+        target_loaded,
+        selected,
+        as_target_align=True,
+        batch_size=cfg.batch_size,
+        use_bf16=cfg.use_bf16,
+    )
+
+    n_total = int(x_all.shape[0])
+    if n_total >= 4 and cfg.val_fraction > 0.0:
+        # Keep contiguous recording tails in held-out calibration slice to avoid adjacent-clip leakage.
+        n_val = max(1, min(n_total - 1, round(n_total * cfg.val_fraction)))
+        n_tr = n_total - n_val
+        x_tr, y_tr = x_all[:n_tr], y_all[:n_tr]
+        x_val, y_val = x_all[n_tr:], y_all[n_tr:]
+    else:
+        x_tr, y_tr = x_all, y_all
+        x_val, y_val = x_all, y_all
+
+    best_lam = float(cfg.ridge_lambdas[0])
+    best_val_cos = -2.0
+    for lam in cfg.ridge_lambdas:
+        cand = _solve_homogeneous_ridge(x_tr, y_tr, float(lam))
+        val_cos = _mean_aligned_cosine(x_val @ cand, y_val)
+        if val_cos > best_val_cos:
+            best_val_cos = val_cos
+            best_lam = float(lam)
+
+    final_bridge = _solve_homogeneous_ridge(x_all, y_all, best_lam)
+    train_cos = _mean_aligned_cosine(x_all @ final_bridge, y_all)
+    return StitchBridgeFit(
+        bridge=final_bridge,
+        best_lambda=best_lam,
+        n_calib_images=n_total,
+        calib_val_cos=best_val_cos,
+        calib_train_cos=train_cos,
+    )
+
+
+@torch.no_grad()
+def evaluate_stitched_machine_devbench(
+    source_loaded: LoadedCheckpoint,
+    target_loaded: LoadedCheckpoint,
+    target_language: CausalLanguageEncoder,
+    target_tokenizer: Any,
+    calib_images: Tensor,
+    data_root: Path,
+    *,
+    source_label: str,
+    target_label: str,
+    mdb_config: MachineDevBenchConfig | None = None,
+    stitch_config: StitchBridgeConfig | None = None,
+) -> dict[str, Any]:
+    """Fit an unlabeled linear bridge ``source_vision -> target_align`` and evaluate on ``Machine-DevBench``."""
+    fit = fit_linear_stitch_bridge(
+        source_loaded,
+        target_loaded,
+        calib_images,
+        config=stitch_config,
+    )
+    mdb_res = evaluate_machine_devbench(
+        source_loaded,
+        target_language,
+        target_tokenizer,
+        data_root,
+        config=mdb_config,
+        stitch_bridge=fit.bridge,
+    )
+    out = dict(mdb_res)
+    out["benchmark"] = "model_stitching"
+    out["source_run"] = source_label
+    out["source_control_arm"] = source_loaded.control_arm
+    out["source_step"] = source_loaded.step
+    out["target_run"] = target_label
+    out["target_control_arm"] = target_loaded.control_arm
+    out["target_step"] = target_loaded.step
+    out["stitch_best_lambda"] = fit.best_lambda
+    out["stitch_n_calib_images"] = fit.n_calib_images
+    out["stitch_calib_val_cos"] = round(fit.calib_val_cos, 6)
+    out["stitch_calib_train_cos"] = round(fit.calib_train_cos, 6)
+    return out

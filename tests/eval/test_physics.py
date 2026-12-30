@@ -166,7 +166,16 @@ def test_intuitive_physics_unplugged_null_actions_categories_and_pixel_anchor(tm
     assert res["n_items"] == 5
     assert res["n_trials"] == 10
     assert res["n_seeds"] == 2
-    for key in ("primary_acc", "secondary_acc", "overall_acc", "whole_acc"):
+    for key in (
+        "primary_acc",
+        "secondary_acc",
+        "overall_acc",
+        "whole_acc",
+        "cosine_primary_acc",
+        "cosine_secondary_acc",
+        "cosine_overall_acc",
+        "cosine_whole_acc",
+    ):
         assert 0.0 <= res[key] <= 1.0
     assert res["primary_acc_ci95_lo"] <= res["primary_acc"] + 1e-6 <= res["primary_acc_ci95_hi"] + 2e-6
     assert "pixel_primary_acc" not in res

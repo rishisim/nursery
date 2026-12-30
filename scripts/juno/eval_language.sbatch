@@ -111,6 +111,23 @@ fi
 if [[ -n "${TOKENIZER_JSON:-}" ]]; then
     CMD+=(--tokenizer-json "${TOKENIZER_JSON}")
 fi
+if [[ -n "${STITCH_SOURCE_CHECKPOINTS:-}" ]]; then
+    IFS=':' read -r -a _STITCH_LIST <<< "${STITCH_SOURCE_CHECKPOINTS}"
+    for _src in "${_STITCH_LIST[@]}"; do
+        if [[ -n "${_src}" ]]; then
+            CMD+=(--stitch-source-checkpoint "${_src}")
+        fi
+    done
+fi
+if [[ "${STITCH_INCLUDE_RANDOM:-0}" == "1" ]]; then
+    CMD+=(--stitch-include-random)
+fi
+if [[ -n "${STITCH_CALIB_DIR:-}" ]]; then
+    CMD+=(--stitch-calib-dir "${STITCH_CALIB_DIR}")
+fi
+if [[ -n "${STITCH_MAX_CALIB_IMAGES:-}" ]]; then
+    CMD+=(--stitch-max-calib-images "${STITCH_MAX_CALIB_IMAGES}")
+fi
 if [[ -n "${SEED:-}" ]]; then
     CMD+=(--seed "${SEED}")
 fi

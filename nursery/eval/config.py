@@ -174,7 +174,7 @@ class PhysicsEvalConfig:
 
 @dataclass(frozen=True)
 class GroundingEvalConfig:
-    """Unplugged Stage 2 cross-modal language grounding & grammar safety settings."""
+    """Unplugged Stage 2 cross-modal language grounding, grammar safety & Rung 4 stitching settings."""
 
     machine_devbench_dir: str = ""
     zorro_dir: str = ""
@@ -187,6 +187,10 @@ class GroundingEvalConfig:
     batch_size: int = 64
     max_trials_per_task: int | None = None
     bootstrap_resamples: int = 1000
+    stitch_source_checkpoints: tuple[str, ...] = ()
+    stitch_include_random_source: bool = False
+    stitch_calib_dir: str = ""
+    stitch_max_calib_images: int = 512
 
     @property
     def machine_devbench_enabled(self) -> bool:
@@ -199,6 +203,12 @@ class GroundingEvalConfig:
     @property
     def ltswap_enabled(self) -> bool:
         return bool(self.ltswap_dir)
+
+    @property
+    def stitching_enabled(self) -> bool:
+        return self.machine_devbench_enabled and (
+            bool(self.stitch_source_checkpoints) or self.stitch_include_random_source
+        )
 
     @property
     def enabled(self) -> bool:
@@ -241,6 +251,7 @@ class EvalConfig:
         raw["segmentation"]["bipartition_taus"] = list(self.segmentation.bipartition_taus)
         raw["physics"]["seeds"] = list(self.physics.seeds)
         raw["grounding"]["styles"] = list(self.grounding.styles)
+        raw["grounding"]["stitch_source_checkpoints"] = list(self.grounding.stitch_source_checkpoints)
         return raw
 
     def validate(self) -> None:
@@ -368,6 +379,16 @@ class EvalConfig:
             raise ValueError(f"grounding.max_trials_per_task must be > 0, got {gr.max_trials_per_task}")
         if gr.bootstrap_resamples < 0:
             raise ValueError(f"grounding.bootstrap_resamples must be >= 0, got {gr.bootstrap_resamples}")
+        if any(not str(p).strip() for p in gr.stitch_source_checkpoints):
+            raise ValueError("grounding.stitch_source_checkpoints entries must be non-empty strings")
+        if gr.stitch_max_calib_images <= 0:
+            raise ValueError(
+                f"grounding.stitch_max_calib_images must be > 0, got {gr.stitch_max_calib_images}"
+            )
+        if (gr.stitch_source_checkpoints or gr.stitch_include_random_source) and not gr.machine_devbench_enabled:
+            raise ValueError(
+                "Model stitching requires grounding.machine_devbench_dir to evaluate cross-modal grounding."
+            )
 
 
 _TOP_LEVEL_SECTIONS: dict[str, type[Any]] = {
@@ -464,9 +485,14 @@ def eval_config_from_dict(raw: dict[str, Any]) -> EvalConfig:
         phys_raw["seeds"] = _coerce_int_tuple(phys_raw["seeds"], "physics.seeds")
 
     gr_raw = raw.get("grounding")
-    if isinstance(gr_raw, dict) and "styles" in gr_raw:
+    if isinstance(gr_raw, dict) and ("styles" in gr_raw or "stitch_source_checkpoints" in gr_raw):
         gr_raw = dict(gr_raw)
-        gr_raw["styles"] = _coerce_str_tuple(gr_raw["styles"], "grounding.styles")
+        if "styles" in gr_raw:
+            gr_raw["styles"] = _coerce_str_tuple(gr_raw["styles"], "grounding.styles")
+        if "stitch_source_checkpoints" in gr_raw:
+            gr_raw["stitch_source_checkpoints"] = _coerce_str_tuple(
+                gr_raw["stitch_source_checkpoints"], "grounding.stitch_source_checkpoints"
+            )
 
     cfg = EvalConfig(
         runtime=_strict_section(RuntimeEvalConfig, "runtime", runtime_raw),

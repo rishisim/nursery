@@ -157,8 +157,34 @@ def test_evaluate_spelke_segmentation_exact_recovery_and_single_forward_pass(tmp
     assert res["ap"] > 0.95
     assert res["ar"] > 0.95
     assert res["best_miou"] >= res["miou"]
+    assert res["centered_best_miou"] > 0.95
     assert res["miou_ci95_lo"] <= res["miou"] + 1e-6 <= res["miou_ci95_hi"] + 2e-6
     assert "bucket_spelke_best_miou" in res and "bucket_entityseg_best_miou" in res
+
+    # Common-mode offset invariance check: adding a massive per-image constant bias (+20.0) drives
+    # uncentered patch cosines -> ~1.0 (collapsing tau<=0.7 to whole-image blob ~0.25), whereas
+    # centered_best_miou removes the scene offset and recovers > 0.95 segmentation!
+    class _BiasedOracle(_ColorPatchBackbone):
+        def encode_image_zero_shot(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
+            out = super().encode_image_zero_shot(images)
+            return {**out, "h": out["h"] + 20.0, "z": out["z"] + 20.0}
+
+    biased_wrapped = wrap_vision_backbone(_BiasedOracle(patch_size=16), control_arm="biased_oracle", patch_size=16)
+    res_biased = evaluate_spelke_segmentation(
+        biased_wrapped,
+        samples,
+        config=SpelkeBenchConfig(
+            feat_res=64,
+            out_res=64,
+            feature_norm="none",
+            bipartition_taus=(0.2, 0.4, 0.6, 0.7),
+            primary_tau=0.2,
+            bootstrap_resamples=0,
+            use_bf16=False,
+        ),
+    )
+    assert res_biased["best_miou"] < 0.30
+    assert res_biased["centered_best_miou"] > 0.95
 
     # End-to-end check on a real CausalVideoEncoder checkpoint.
     exp_cfg = ExperimentConfig(

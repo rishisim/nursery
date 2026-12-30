@@ -17,11 +17,15 @@ from nursery.eval.checkpoints import load_checkpoint, load_unplugged_stage2_chec
 from nursery.eval.grounding import (
     LTSwapConfig,
     MachineDevBenchConfig,
+    StitchBridgeConfig,
     ZorroConfig,
+    collect_calibration_images_from_batches,
     compute_norton_image_text_similarity,
     evaluate_ltswap,
     evaluate_machine_devbench,
+    evaluate_stitched_machine_devbench,
     evaluate_zorro,
+    fit_linear_stitch_bridge,
 )
 from nursery.training.config import (
     DataConfig,
@@ -457,4 +461,137 @@ def test_zorro_non_alphabetical_task_order_and_ltswap_separate_pair_protocol(
     )
     assert res_lt["wordswap_acc"] == pytest.approx(0.5, abs=1e-6)
     assert res_lt["ltswap_macro_acc"] == pytest.approx(0.5, abs=1e-6)
-    assert res_lt["wordswap_paired_acc"] == pytest.approx(1.0, abs=1e-6)
+    assert res_lt["wordswap_paired_acc"] == pytest.approx(1.0, abs=1.0e-6)
+
+
+def test_rung4_model_stitching_self_identity_anti_leakage_and_cli(tmp_path: Path) -> None:
+    ckpt_imu, tok_path = _tiny_stage2_ckpt_and_tokenizer(tmp_path)
+    # Create a second Stage 2 checkpoint (video_only, seed=3) so cross-model stitching has distinct weights.
+    meta_imu = json.loads((ckpt_imu / "meta.json").read_text(encoding="utf-8"))
+    import dataclasses
+
+    from nursery.eval.checkpoints import experiment_config_from_dict
+
+    cfg_imu = experiment_config_from_dict(meta_imu["config"])
+    cfg_vid = dataclasses.replace(
+        cfg_imu,
+        data=dataclasses.replace(cfg_imu.data, control_arm="video_only"),
+        train=dataclasses.replace(cfg_imu.train, seed=3),
+    )
+    trainer_vid = Trainer(cfg_vid, device=torch.device("cpu"))
+    trainer_vid.step = 10
+    ckpt_vid = trainer_vid.save_checkpoint(tmp_path / "stage2_video_only")
+
+    mdb_dir = _make_synthetic_machine_devbench(tmp_path)
+    from nursery.data.tokenizer import load_bpe_tokenizer
+
+    tok = load_bpe_tokenizer(tok_path)
+    loaded_imu, lang_imu = load_unplugged_stage2_checkpoint(ckpt_imu, device="cpu")
+    loaded_vid, _lang_vid = load_unplugged_stage2_checkpoint(ckpt_vid, device="cpu")
+
+    # 1. Self-stitching identity check on sufficient unlabeled calibration frames (N=96 > D_vis=32):
+    # stitching an encoder onto itself must achieve near-1.0 cosine alignment and reproduce native Machine-DevBench.
+    rng = np.random.default_rng(42)
+    calib_dir = tmp_path / "unlabeled_calib"
+    calib_dir.mkdir()
+    for idx in range(96):
+        Image.fromarray(rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)).save(
+            calib_dir / f"cal_{idx:03d}.png"
+        )
+    fake_batches = [
+        {"frames": torch.randn(4, 2, 4, 3, 48, 48, generator=torch.Generator().manual_seed(b))}
+        for b in range(16)
+    ]
+    calib_imgs = collect_calibration_images_from_batches(fake_batches, max_images=96)
+    assert calib_imgs.shape == (96, 3, 48, 48)
+
+    mdb_cfg = MachineDevBenchConfig(height=48, width=48, bootstrap_resamples=0, use_bf16=False)
+    native_res = evaluate_machine_devbench(loaded_imu, lang_imu, tok, mdb_dir, config=mdb_cfg)
+    self_fit = fit_linear_stitch_bridge(
+        loaded_imu,
+        loaded_imu,
+        calib_imgs,
+        config=StitchBridgeConfig(ridge_lambdas=(1e-6,), val_fraction=0.2, use_bf16=False),
+    )
+    assert self_fit.calib_val_cos > 0.9999
+    assert self_fit.calib_train_cos > 0.9999
+    self_stitched = evaluate_stitched_machine_devbench(
+        loaded_imu,
+        loaded_imu,
+        lang_imu,
+        tok,
+        calib_imgs,
+        mdb_dir,
+        source_label="stage2_run",
+        target_label="stage2_run",
+        mdb_config=mdb_cfg,
+        stitch_config=StitchBridgeConfig(ridge_lambdas=(1e-6,), val_fraction=0.2, use_bf16=False),
+    )
+    assert self_stitched["benchmark"] == "model_stitching"
+    assert self_stitched["overall_acc"] == pytest.approx(native_res["overall_acc"], abs=1e-6)
+
+    # 2. Boundary & error guards (full learner rejection, bad shapes, empty batches, anti-leakage guard).
+    loaded_full = load_checkpoint(ckpt_imu, device="cpu", vision_only=False)
+    with pytest.raises(ValueError, match="learner must be None"):
+        fit_linear_stitch_bridge(loaded_full, loaded_vid, calib_imgs)
+    with pytest.raises(ValueError, match="calib_images must have shape"):
+        fit_linear_stitch_bridge(loaded_imu, loaded_vid, torch.zeros((0, 3, 48, 48)))
+    with pytest.raises(ValueError, match="0 frames"):
+        collect_calibration_images_from_batches([], max_images=8)
+
+    cli = _load_eval_language_cli()
+    # Passing Machine-DevBench dir as stitch_calib_dir MUST fail (benchmark leakage prohibited!).
+    rc_leak = cli.main(
+        [
+            "--checkpoint",
+            str(ckpt_vid),
+            "--machine-devbench-dir",
+            str(mdb_dir),
+            "--stitch-source-checkpoint",
+            str(ckpt_imu),
+            "--stitch-calib-dir",
+            str(mdb_dir),
+            "--tokenizer-json",
+            str(tok_path),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-dir",
+            str(tmp_path / "leak_out"),
+        ]
+    )
+    assert rc_leak == 1
+
+    # 3. End-to-end CLI 2x2 + random-init control stitching across (real_imu <-> video_only).
+    stitch_out = tmp_path / "stitch_cli_out"
+    rc_ok = cli.main(
+        [
+            "--checkpoint",
+            str(ckpt_vid),
+            "--machine-devbench-dir",
+            str(mdb_dir),
+            "--stitch-source-checkpoint",
+            str(ckpt_imu),
+            "--stitch-include-random",
+            "--stitch-calib-dir",
+            str(calib_dir),
+            "--stitch-max-calib-images",
+            "32",
+            "--tokenizer-json",
+            str(tok_path),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-dir",
+            str(stitch_out),
+        ]
+    )
+    assert rc_ok == 0
+    rows = json.loads((stitch_out / "results.json").read_text(encoding="utf-8"))["results"]
+    assert [r["benchmark"] for r in rows] == ["machine_devbench", "model_stitching", "model_stitching"]
+    assert rows[1]["source_control_arm"] == "real_imu"
+    assert rows[1]["target_control_arm"] == "video_only"
+    assert rows[2]["source_control_arm"] == "random_init"
+    assert rows[2]["target_control_arm"] == "video_only"

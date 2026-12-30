@@ -268,6 +268,8 @@ def evaluate_intuitive_physics(
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
             z_f2 = learner.extract_prediction_target(f2_t)["z"][0].float().cpu()  # (P, D_z)
             z_f3 = learner.extract_prediction_target(f3_t)["z"][0].float().cpu()
+        z_f2_norm = F.normalize(z_f2, dim=-1, eps=1e-8)
+        z_f3_norm = F.normalize(z_f3, dim=-1, eps=1e-8)
 
         has_pix = learner.predictor.pixel_anchor_head is not None
         rgb_f2 = patchify_rgb_targets(f2_t, ps)[0].float().cpu() if has_pix else None
@@ -315,8 +317,15 @@ def evaluate_intuitive_physics(
             err_ctx = (z_pred - z_f2[mask_idx_cpu]).pow(2).mean(dim=-1)
             err_tgt = (z_pred - z_f3[mask_idx_cpu]).pow(2).mean(dim=-1)
 
+            z_pred_norm = F.normalize(z_pred, dim=-1, eps=1e-8)
+            cos_err_ctx = 1.0 - (z_pred_norm * z_f2_norm[mask_idx_cpu]).sum(dim=-1)
+            cos_err_tgt = 1.0 - (z_pred_norm * z_f3_norm[mask_idx_cpu]).sum(dim=-1)
+
             whole_acc, whole_graded = _score_region_distances(
                 err_ctx, err_tgt, mask_idx_cpu, ones_mask, ones_mask
+            )
+            c_whole_acc, _ = _score_region_distances(
+                cos_err_ctx, cos_err_tgt, mask_idx_cpu, ones_mask, ones_mask
             )
             trial: dict[str, Any] = {
                 "item_key": item.item_key,
@@ -324,13 +333,18 @@ def evaluate_intuitive_physics(
                 "seed": int(seed),
                 "whole_acc": whole_acc,
                 "whole_graded": whole_graded,
+                "cosine_whole_acc": c_whole_acc,
             }
             for r in PHYSICS_REGIONS:
                 r_acc, r_graded = _score_region_distances(
                     err_ctx, err_tgt, mask_idx_cpu, f2_grid_masks[r], f3_grid_masks[r]
                 )
+                cr_acc, _ = _score_region_distances(
+                    cos_err_ctx, cos_err_tgt, mask_idx_cpu, f2_grid_masks[r], f3_grid_masks[r]
+                )
                 trial[f"{r}_acc"] = r_acc
                 trial[f"{r}_graded"] = r_graded
+                trial[f"cosine_{r}_acc"] = cr_acc
 
             if has_pix and "pixel_pred" in pred_out and rgb_f2 is not None and rgb_f3 is not None:
                 p_pred = pred_out["pixel_pred"][0].float().cpu()
@@ -367,6 +381,10 @@ def evaluate_intuitive_physics(
         "overall_graded",
         "whole_acc",
         "whole_graded",
+        "cosine_primary_acc",
+        "cosine_secondary_acc",
+        "cosine_overall_acc",
+        "cosine_whole_acc",
         "pixel_primary_acc",
         "pixel_whole_acc",
     ]
