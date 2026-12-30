@@ -16,7 +16,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -332,6 +332,7 @@ class BabyViewStretchDataset:
         prefix_tier: str | None = "10%",
         config: StretchDatasetConfig | None = None,
         video_decoder: Callable[[Path, np.ndarray, int, int], np.ndarray] | None = None,
+        allowed_recording_ids: Collection[str] | None = None,
     ) -> None:
         self.config = config or StretchDatasetConfig()
         if self.config.control_arm not in VALID_CONTROL_ARMS:
@@ -345,6 +346,7 @@ class BabyViewStretchDataset:
 
         manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
         tiers = allowed_prefix_tiers(prefix_tier)
+        allowed_rec_set = frozenset(allowed_recording_ids) if allowed_recording_ids is not None else None
 
         self.recordings: list[dict[str, Any]] = []
         for rec in manifest.get("recordings", []):
@@ -353,6 +355,8 @@ class BabyViewStretchDataset:
             if tiers is not None and rec.get("prefix_tier") not in tiers:
                 continue
             uvid = str(rec["unique_video_id"])
+            if allowed_rec_set is not None and uvid not in allowed_rec_set:
+                continue
             vid_path = self.video_dir / f"{uvid}.mp4"
             if not vid_path.is_file():
                 continue

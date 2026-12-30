@@ -1,0 +1,61 @@
+# Canonical Regime A Unplugged Vision & World-Model Evaluation Configuration
+# Locks evaluation resolutions, feature space, ridge grid, batching, and CIs
+# across all 5 matched-FLOPs control arms + Step-0 random & external baselines.
+
+runtime:
+  feature_space: "h"
+  precision: "bf16"
+  seed: 0
+  all_checkpoints: false
+  include_random_baseline: false
+  random_baseline_config: ""
+  device: null
+  out_dir: "outputs/eval/vision"
+
+babyview:
+  staging_root: ""
+  manifest_path: ""
+  video_dir: ""
+  imu_cache_dir: ""
+  flow_cache_dir: ""
+  split: "val"
+  prefix_tier: "all"
+  control_arm: null
+  batch_size: 4
+  max_batches: 32
+  num_workers: 2
+  max_geometry_patches: 4096
+  enforce_common_recordings: true
+
+point_tracking:
+  dataset_path: ""
+  height: 144
+  width: 256
+  encoding_mode: "multi_frame"
+  clip_len: null
+  query_mode: "first"
+  readout: "soft_argmax_local"
+  local_radius: 1
+  temperature: 0.05
+  frame_stride: 1
+  batch_size: 16
+  max_videos: null
+  bootstrap_resamples: 1000
+
+depth:
+  dense_manifest: ""
+  dense_depth_scale: 1000.0
+  relative_manifest: ""
+  height: 192
+  width: 256
+  concat_global: true
+  min_depth: 0.1
+  max_depth: 10.0
+  ridge_lambdas: [0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 100.0]
+  val_fraction: 0.15
+  pairwise_samples_per_image: 200
+  pairwise_min_ratio: 1.10
+  batch_size: 32
+  max_train: null
+  max_test: null
+  bootstrap_resamples: 1000
