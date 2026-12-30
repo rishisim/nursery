@@ -334,6 +334,9 @@ def evaluate_intuitive_physics(
                 "whole_acc": whole_acc,
                 "whole_graded": whole_graded,
                 "cosine_whole_acc": c_whole_acc,
+                "z_pred_energy": float(z_pred.pow(2).mean().item()),
+                "z_ctx_energy": float(z_f2[mask_idx_cpu].pow(2).mean().item()),
+                "z_tgt_energy": float(z_f3[mask_idx_cpu].pow(2).mean().item()),
             }
             for r in PHYSICS_REGIONS:
                 r_acc, r_graded = _score_region_distances(
@@ -385,23 +388,35 @@ def evaluate_intuitive_physics(
         "cosine_secondary_acc",
         "cosine_overall_acc",
         "cosine_whole_acc",
+        "z_pred_energy",
+        "z_ctx_energy",
+        "z_tgt_energy",
         "pixel_primary_acc",
         "pixel_whole_acc",
     ]
     for key in metric_keys:
         vals = [float(r[key]) for r in rows if r.get(key) is not None]
         if vals:
-            result[key] = round(sum(vals) / float(len(vals)), 6)
+            out_key = f"mean_{key}" if key.startswith("z_") else key
+            result[out_key] = round(sum(vals) / float(len(vals)), 6)
 
     for cat in sorted({r["category"] for r in rows}):
         cat_slug = cat.split(".", 1)[-1]
-        for key in ("primary_acc", "overall_acc", "whole_acc"):
+        for key in (
+            "primary_acc",
+            "overall_acc",
+            "whole_acc",
+            "cosine_primary_acc",
+            "cosine_overall_acc",
+        ):
             vals = [float(r[key]) for r in rows if r["category"] == cat and r.get(key) is not None]
             if vals:
                 result[f"cat_{cat_slug}_{key}"] = round(sum(vals) / float(len(vals)), 6)
 
     if cfg.bootstrap_resamples > 0:
-        for off, key in enumerate(("primary_acc", "overall_acc", "whole_acc")):
+        for off, key in enumerate(
+            ("primary_acc", "overall_acc", "whole_acc", "cosine_primary_acc", "cosine_overall_acc")
+        ):
             pairs = [(float(r[key]), str(r["item_key"])) for r in rows if r.get(key) is not None]
             if pairs:
                 lo, hi = clustered_bootstrap_ci(

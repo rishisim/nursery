@@ -351,15 +351,26 @@ def format_summary_line(row: dict[str, Any]) -> str:
             f"ratio={row.get('stereo_ratio_mean')} (chance=0.5)"
         )
     if bench == "spelke_segmentation":
+        c_extra = (
+            f" centered_best={row.get('centered_best_miou')}@{row.get('centered_best_tau')}"
+            f" patch_cos={row.get('mean_patch_cos')}"
+            if "centered_best_miou" in row
+            else ""
+        )
         return (
             f"{header} | best_tau={row.get('best_tau')} best_miou={row.get('best_miou')} "
-            f"best_ar={row.get('best_ar')} miou@{row.get('primary_tau')}={row.get('miou')}"
+            f"best_ar={row.get('best_ar')} miou@{row.get('primary_tau')}={row.get('miou')}{c_extra}"
         )
     if bench == "intuitive_physics":
+        cos_extra = (
+            f" cos_primary={row.get('cosine_primary_acc')} cos_overall={row.get('cosine_overall_acc')}"
+            if "cosine_primary_acc" in row
+            else ""
+        )
         return (
             f"{header} | primary={row.get('primary_acc')} "
             f"[{row.get('primary_acc_ci95_lo')},{row.get('primary_acc_ci95_hi')}] "
-            f"secondary={row.get('secondary_acc')} overall={row.get('overall_acc')} (chance=0.5)"
+            f"secondary={row.get('secondary_acc')} overall={row.get('overall_acc')}{cos_extra} (chance=0.5)"
         )
     if bench == "machine_devbench":
         return (
@@ -369,7 +380,8 @@ def format_summary_line(row: dict[str, Any]) -> str:
         )
     if bench == "model_stitching":
         return (
-            f"{header} | stitch={row.get('source_run')}->{row.get('target_run')} "
+            f"{header} | stitch={row.get('source_run')}@{row.get('source_step')}->"
+            f"{row.get('target_run')}@{row.get('target_step')} "
             f"overall={row.get('overall_acc')} lex={row.get('lexical_acc')} gram={row.get('grammatical_acc')} "
             f"val_cos={row.get('stitch_calib_val_cos')} n_cal={row.get('stitch_n_calib_images')}"
         )
@@ -940,6 +952,59 @@ def _load_stitch_calibration_images(
     )
 
 
+def _checkpoint_step(ckpt_dir: Path) -> int:
+    meta_path = ckpt_dir / "meta.json"
+    if meta_path.is_file():
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if "step" in raw:
+            return int(raw["step"])
+    if ckpt_dir.name.startswith("step_"):
+        try:
+            return int(ckpt_dir.name.split("_", 1)[1])
+        except ValueError:
+            pass
+    return -1
+
+
+def _resolve_stitch_sources_for_target(
+    source_specs: Sequence[str],
+    *,
+    target_ckpt: Path,
+    all_checkpoints: bool,
+) -> list[Path]:
+    """Resolve source checkpoints for ``target_ckpt``, enforcing step parity under ``--all-checkpoints``."""
+    if not source_specs:
+        return []
+    if not all_checkpoints:
+        return _discover_unique_checkpoints([Path(p) for p in source_specs], all_checkpoints=False)
+
+    target_step = _checkpoint_step(target_ckpt)
+    matched: list[Path] = []
+    seen: set[Path] = set()
+    for raw_spec in source_specs:
+        spec_path = Path(raw_spec)
+        cands = discover_checkpoints(spec_path, latest_only=False)
+        if not cands:
+            raise FileNotFoundError("No checkpoints discovered for stitch_source_checkpoint")
+        if len(cands) == 1 and spec_path.resolve() == cands[0].resolve():
+            chosen = cands[0]
+        else:
+            step_matches = [
+                c for c in cands if c.name == target_ckpt.name or _checkpoint_step(c) == target_step
+            ]
+            if not step_matches:
+                raise ValueError(
+                    f"Experience-matched stitching under --all-checkpoints requires a step={target_step} "
+                    "checkpoint in every multi-checkpoint stitch source directory."
+                )
+            chosen = step_matches[-1]
+        resolved = chosen.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            matched.append(chosen)
+    return matched
+
+
 def run_language_evaluation(
     eval_cfg: EvalConfig,
     checkpoints: Sequence[Path],
@@ -963,14 +1028,12 @@ def run_language_evaluation(
         for p in ckpt_paths
     ]
     common_val_ids, ref_imu, ref_flow, ref_audio = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
-    stitch_sources = (
+    if gr.stitch_source_checkpoints and not rt.all_checkpoints:
+        # Fail fast before expensive val calibration if any stitch source path is invalid.
         _discover_unique_checkpoints(
             [Path(p) for p in gr.stitch_source_checkpoints],
             all_checkpoints=False,
         )
-        if gr.stitch_source_checkpoints
-        else []
-    )
     stitch_calib_imgs: Tensor | None = None
     if gr.stitching_enabled:
         stitch_calib_imgs = _load_stitch_calibration_images(
@@ -1067,6 +1130,11 @@ def run_language_evaluation(
                     )
                 )
                 if gr.stitching_enabled and stitch_calib_imgs is not None:
+                    stitch_sources = _resolve_stitch_sources_for_target(
+                        gr.stitch_source_checkpoints,
+                        target_ckpt=ckpt_path,
+                        all_checkpoints=rt.all_checkpoints,
+                    )
                     stitch_cfg = StitchBridgeConfig(
                         max_calib_images=gr.stitch_max_calib_images,
                         batch_size=gr.batch_size,

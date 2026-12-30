@@ -277,6 +277,18 @@ def compute_spelke_image_metrics(pred_segments: np.ndarray, gt_segments: np.ndar
     }
 
 
+def _mean_offdiag_patch_cosine(feats_nhwd: Tensor) -> float:
+    """Compute exact mean off-diagonal within-image patch cosine similarity in O(N * P * D)."""
+    n_img, h_p, w_p, dim = feats_nhwd.shape
+    n_patches = h_p * w_p
+    if n_patches <= 1:
+        return 1.0
+    normed = F.normalize(feats_nhwd.reshape(n_img, n_patches, dim).float(), dim=-1, eps=1e-8)
+    mean_vec_sq = normed.mean(dim=1).pow(2).sum(dim=-1)  # ||(1/P) sum_i u_i||^2
+    per_img_offdiag = (float(n_patches) * mean_vec_sq - 1.0) / float(n_patches - 1)
+    return float(per_img_offdiag.mean().item())
+
+
 @torch.no_grad()
 def evaluate_spelke_segmentation(
     loaded: LoadedCheckpoint,
@@ -332,6 +344,8 @@ def evaluate_spelke_segmentation(
     # Also evaluate per-image spatial-mean-centered features (zero extra ViT pass) to factor out
     # per-image illumination/scene common-mode offsets when SIGReg isotropy is applied across batch B.
     centered_feats = all_feats - all_feats.mean(dim=(1, 2), keepdim=True)
+    mean_patch_cos = _mean_offdiag_patch_cosine(all_feats)
+    centered_mean_patch_cos = _mean_offdiag_patch_cosine(centered_feats)
     centered_per_tau: dict[float, list[dict[str, float]]] = {t: [] for t in cfg.bipartition_taus}
 
     for idx, item in enumerate(selected):
@@ -409,6 +423,8 @@ def evaluate_spelke_segmentation(
         "centered_best_miou": round(cbest["miou"], 6),
         "centered_best_ap": round(cbest["ap"], 6),
         "centered_best_ar": round(cbest["ar"], 6),
+        "mean_patch_cos": round(mean_patch_cos, 6),
+        "centered_mean_patch_cos": round(centered_mean_patch_cos, 6),
     }
 
     for tau in cfg.bipartition_taus:
@@ -424,13 +440,21 @@ def evaluate_spelke_segmentation(
     if cfg.bootstrap_resamples > 0:
         prim_mious = [m["miou"] for m in per_tau_metrics[cfg.primary_tau]]
         best_mious = [m["miou"] for m in per_tau_metrics[best_tau]]
+        cbest_mious = [m["miou"] for m in centered_per_tau[centered_best_tau]]
         lo_p, hi_p = clustered_bootstrap_ci(
             prim_mious, cluster_ids=image_ids, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
         )
         lo_b, hi_b = clustered_bootstrap_ci(
             best_mious, cluster_ids=image_ids, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 1
         )
+        lo_cb, hi_cb = clustered_bootstrap_ci(
+            cbest_mious, cluster_ids=image_ids, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 2
+        )
         result["miou_ci95_lo"], result["miou_ci95_hi"] = round(lo_p, 6), round(hi_p, 6)
         result["best_miou_ci95_lo"], result["best_miou_ci95_hi"] = round(lo_b, 6), round(hi_b, 6)
+        result["centered_best_miou_ci95_lo"], result["centered_best_miou_ci95_hi"] = (
+            round(lo_cb, 6),
+            round(hi_cb, 6),
+        )
 
     return result

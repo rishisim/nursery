@@ -159,6 +159,13 @@ def test_evaluate_spelke_segmentation_exact_recovery_and_single_forward_pass(tmp
     assert res["best_miou"] >= res["miou"]
     assert res["centered_best_miou"] > 0.95
     assert res["miou_ci95_lo"] <= res["miou"] + 1e-6 <= res["miou_ci95_hi"] + 2e-6
+    assert (
+        res["centered_best_miou_ci95_lo"]
+        <= res["centered_best_miou"] + 1e-6
+        <= res["centered_best_miou_ci95_hi"] + 2e-6
+    )
+    assert -1.0 <= res["mean_patch_cos"] <= 1.0
+    assert -1.0 <= res["centered_mean_patch_cos"] <= 1.0
     assert "bucket_spelke_best_miou" in res and "bucket_entityseg_best_miou" in res
 
     # Common-mode offset invariance check: adding a massive per-image constant bias (+20.0) drives
@@ -185,6 +192,8 @@ def test_evaluate_spelke_segmentation_exact_recovery_and_single_forward_pass(tmp
     )
     assert res_biased["best_miou"] < 0.30
     assert res_biased["centered_best_miou"] > 0.95
+    assert res_biased["mean_patch_cos"] > 0.99
+    assert res_biased["centered_mean_patch_cos"] < 0.25
 
     # End-to-end check on a real CausalVideoEncoder checkpoint.
     exp_cfg = ExperimentConfig(

@@ -13,6 +13,7 @@ Evaluates an unplugged ``(CausalVideoEncoder, CausalLanguageEncoder)`` pair with
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections import defaultdict
 from collections.abc import Sequence
@@ -957,43 +958,74 @@ def collect_calibration_images_from_batches(
     batches: Sequence[dict[str, Any]] | Any,
     *,
     max_images: int = 512,
+    primary_clips_per_stretch: int = 2,
 ) -> Tensor:
     """Extract up to ``max_images`` unlabeled RGB frames ``(N, 3, H, W)`` from stretch batches.
 
-    Samples middle frames across clips in each stretch so stitched linear bridges
-    are calibrated strictly on unlabeled video frames (zero benchmark label leakage).
+    Prioritizes up to ``primary_clips_per_stretch`` well-spaced clips per stretch across
+    batches first so calibration spans broad held-out recordings rather than concentrating
+    all 8 correlated clips from the earliest stretches, while deterministically topping up
+    from remaining buffered clips when small datasets or tests have fewer total stretches.
     """
     if max_images <= 0:
         raise ValueError(f"max_images must be > 0, got {max_images}")
-    collected: list[Tensor] = []
-    count = 0
+    if primary_clips_per_stretch <= 0:
+        raise ValueError(f"primary_clips_per_stretch must be > 0, got {primary_clips_per_stretch}")
+
+    primary: list[Tensor] = []
+    overflow: list[Tensor] = []
+    primary_count = 0
+    overflow_budget = max_images
+
     for batch in batches:
         frames = batch.get("frames") if isinstance(batch, dict) else None
         if not isinstance(frames, Tensor):
             continue
         if frames.ndim == 6:
-            # (B, M, K, 3, H, W) -> take middle frame K // 2 of each clip -> (B*M, 3, H, W)
+            # (B, M, K, 3, H, W) -> middle frame K // 2 of each clip -> (B, M, 3, H, W)
             bsz, m_clips, k_frames, ch, height, width = frames.shape
-            mid = frames[:, :, k_frames // 2].reshape(bsz * m_clips, ch, height, width)
+            mid_bm = frames[:, :, k_frames // 2]
+            if m_clips <= primary_clips_per_stretch:
+                prim_idx = list(range(m_clips))
+                rem_idx: list[int] = []
+            else:
+                step = max(1, m_clips // primary_clips_per_stretch)
+                prim_idx = [min(m_clips - 1, i * step) for i in range(primary_clips_per_stretch)]
+                prim_set = set(prim_idx)
+                rem_idx = [i for i in range(m_clips) if i not in prim_set]
+            prim_frames = mid_bm[:, prim_idx].reshape(bsz * len(prim_idx), ch, height, width)
+            rem_frames = (
+                mid_bm[:, rem_idx].reshape(bsz * len(rem_idx), ch, height, width) if rem_idx else None
+            )
         elif frames.ndim == 5:
-            # (N_clips, K, 3, H, W)
             n_clips, k_frames, ch, height, width = frames.shape
-            mid = frames[:, k_frames // 2].reshape(n_clips, ch, height, width)
+            prim_frames = frames[:, k_frames // 2].reshape(n_clips, ch, height, width)
+            rem_frames = None
         elif frames.ndim == 4:
-            mid = frames
+            prim_frames = frames
+            rem_frames = None
         else:
             raise ValueError(f"Expected 4D-6D frames tensor in calibration batch, got {tuple(frames.shape)}")
 
-        take = min(max_images - count, int(mid.shape[0]))
+        take = min(max_images - primary_count, int(prim_frames.shape[0]))
         if take > 0:
-            collected.append(mid[:take].detach().float().cpu())
-            count += take
-        if count >= max_images:
+            primary.append(prim_frames[:take].detach().float().cpu())
+            primary_count += take
+        if rem_frames is not None and overflow_budget > 0 and primary_count < max_images:
+            rem_take = min(overflow_budget, int(rem_frames.shape[0]))
+            if rem_take > 0:
+                overflow.append(rem_frames[:rem_take].detach().float().cpu())
+                overflow_budget -= rem_take
+        if primary_count >= max_images:
             break
 
-    if not collected:
+    if not primary:
         raise ValueError("Calibration batches yielded 0 frames for linear model stitching.")
-    return torch.cat(collected, dim=0)
+    if primary_count < max_images and overflow:
+        need = max_images - primary_count
+        extra = torch.cat(overflow, dim=0)[:need]
+        return torch.cat([*primary, extra], dim=0)
+    return torch.cat(primary, dim=0)
 
 
 @torch.no_grad()
@@ -1153,22 +1185,31 @@ def evaluate_stitched_machine_devbench(
         calib_images,
         config=stitch_config,
     )
+    base_mdb = mdb_config or MachineDevBenchConfig()
+    resolved_mdb = (
+        base_mdb
+        if base_mdb.lse_temp is not None
+        else dataclasses.replace(base_mdb, lse_temp=float(target_loaded.config.loss.norton_lse_temp))
+    )
     mdb_res = evaluate_machine_devbench(
         source_loaded,
         target_language,
         target_tokenizer,
         data_root,
-        config=mdb_config,
+        config=resolved_mdb,
         stitch_bridge=fit.bridge,
     )
     out = dict(mdb_res)
+    out.update(target_loaded.metadata_fields())
     out["benchmark"] = "model_stitching"
     out["source_run"] = source_label
     out["source_control_arm"] = source_loaded.control_arm
     out["source_step"] = source_loaded.step
+    out["source_frame_views_seen"] = source_loaded.frame_views_seen
     out["target_run"] = target_label
     out["target_control_arm"] = target_loaded.control_arm
     out["target_step"] = target_loaded.step
+    out["target_frame_views_seen"] = target_loaded.frame_views_seen
     out["stitch_best_lambda"] = fit.best_lambda
     out["stitch_n_calib_images"] = fit.n_calib_images
     out["stitch_calib_val_cos"] = round(fit.calib_val_cos, 6)

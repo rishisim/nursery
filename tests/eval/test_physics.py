@@ -178,9 +178,18 @@ def test_intuitive_physics_unplugged_null_actions_categories_and_pixel_anchor(tm
     ):
         assert 0.0 <= res[key] <= 1.0
     assert res["primary_acc_ci95_lo"] <= res["primary_acc"] + 1e-6 <= res["primary_acc_ci95_hi"] + 2e-6
+    assert (
+        res["cosine_primary_acc_ci95_lo"]
+        <= res["cosine_primary_acc"] + 1e-6
+        <= res["cosine_primary_acc_ci95_hi"] + 2e-6
+    )
+    assert res["mean_z_pred_energy"] >= 0.0
+    assert res["mean_z_ctx_energy"] >= 0.0
+    assert res["mean_z_tgt_energy"] >= 0.0
     assert "pixel_primary_acc" not in res
     for slug in ("cohesion", "support_top", "support_bottom", "force_transfer", "force_separation"):
         assert f"cat_{slug}_primary_acc" in res
+        assert f"cat_{slug}_cosine_primary_acc" in res
 
     # Pilot Check 1 pixel anchor head also produces pixel-space physics accuracy.
     ckpt_pix = _tiny_physics_ckpt(tmp_path, use_pixel_anchor=True)

@@ -593,5 +593,116 @@ def test_rung4_model_stitching_self_identity_anti_leakage_and_cli(tmp_path: Path
     assert [r["benchmark"] for r in rows] == ["machine_devbench", "model_stitching", "model_stitching"]
     assert rows[1]["source_control_arm"] == "real_imu"
     assert rows[1]["target_control_arm"] == "video_only"
+    assert rows[1]["step"] == 10
+    assert rows[1]["source_step"] == 10 and rows[1]["target_step"] == 10
     assert rows[2]["source_control_arm"] == "random_init"
     assert rows[2]["target_control_arm"] == "video_only"
+    assert rows[2]["control_arm"] == "video_only"
+    assert rows[2]["step"] == 10
+    assert rows[2]["source_step"] == 0 and rows[2]["target_step"] == 10
+    assert rows[2]["source_frame_views_seen"] == 0
+    assert rows[2]["frame_views_seen"] == rows[2]["target_frame_views_seen"] > 0
+
+    # 4. Target lse_temp resolution check: when mdb_config.lse_temp is None, stitching MUST use
+    # target_loaded.config.loss.norton_lse_temp rather than source_loaded.config.loss.norton_lse_temp.
+    bad_temp_src = dataclasses.replace(
+        loaded_imu,
+        config=dataclasses.replace(
+            loaded_imu.config,
+            loss=dataclasses.replace(loaded_imu.config.loss, norton_lse_temp=25.0),
+        ),
+    )
+    stitched_default_temp = evaluate_stitched_machine_devbench(
+        bad_temp_src,
+        loaded_imu,
+        lang_imu,
+        tok,
+        calib_imgs,
+        mdb_dir,
+        source_label="bad_temp_src",
+        target_label="target_imu",
+        mdb_config=MachineDevBenchConfig(height=48, width=48, lse_temp=None, bootstrap_resamples=0, use_bf16=False),
+        stitch_config=StitchBridgeConfig(ridge_lambdas=(1e-6,), val_fraction=0.2, use_bf16=False),
+    )
+    assert stitched_default_temp["lse_temp"] == pytest.approx(
+        float(loaded_imu.config.loss.norton_lse_temp), abs=1e-6
+    )
+
+    # 5. Multi-checkpoint (--all-checkpoints) experience-matched step pairing check (5 -> 5, 10 -> 10).
+    imu_run_root = ckpt_imu.parent.parent
+    vid_run_root = ckpt_vid.parent.parent
+    trainer_imu_5 = Trainer(cfg_imu, device=torch.device("cpu"))
+    trainer_imu_5.step = 5
+    trainer_imu_5.save_checkpoint(imu_run_root)
+    trainer_vid_5 = Trainer(cfg_vid, device=torch.device("cpu"))
+    trainer_vid_5.step = 5
+    trainer_vid_5.save_checkpoint(vid_run_root)
+
+    traj_out = tmp_path / "stitch_traj_out"
+    rc_traj = cli.main(
+        [
+            "--checkpoint",
+            str(vid_run_root),
+            "--all-checkpoints",
+            "--machine-devbench-dir",
+            str(mdb_dir),
+            "--stitch-source-checkpoint",
+            str(imu_run_root),
+            "--stitch-include-random",
+            "--stitch-calib-dir",
+            str(calib_dir),
+            "--stitch-max-calib-images",
+            "32",
+            "--tokenizer-json",
+            str(tok_path),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-dir",
+            str(traj_out),
+        ]
+    )
+    assert rc_traj == 0
+    traj_rows = json.loads((traj_out / "results.json").read_text(encoding="utf-8"))["results"]
+    cross_rows = [
+        r for r in traj_rows if r["benchmark"] == "model_stitching" and r["source_control_arm"] == "real_imu"
+    ]
+    rand_rows = [
+        r for r in traj_rows if r["benchmark"] == "model_stitching" and r["source_control_arm"] == "random_init"
+    ]
+    assert [(r["source_step"], r["target_step"], r["step"]) for r in cross_rows] == [
+        (5, 5, 5),
+        (10, 10, 10),
+    ]
+    assert [(r["source_step"], r["target_step"], r["step"]) for r in rand_rows] == [
+        (0, 5, 5),
+        (0, 10, 10),
+    ]
+
+    # Removing step_0000005 from multi-checkpoint stitch source MUST fail rather than leaking step_0000010!
+    import shutil
+
+    shutil.rmtree(imu_run_root / "checkpoints" / "step_0000005")
+    rc_mismatch = cli.main(
+        [
+            "--checkpoint",
+            str(vid_run_root),
+            "--all-checkpoints",
+            "--machine-devbench-dir",
+            str(mdb_dir),
+            "--stitch-source-checkpoint",
+            str(imu_run_root),
+            "--stitch-calib-dir",
+            str(calib_dir),
+            "--tokenizer-json",
+            str(tok_path),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-dir",
+            str(tmp_path / "mismatch_out"),
+        ]
+    )
+    assert rc_mismatch == 1

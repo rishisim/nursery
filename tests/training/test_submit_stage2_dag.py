@@ -37,6 +37,14 @@ def test_stage2_dag_no_collisions_valid_configs_and_anti_starvation(capsys) -> N
 
     train_specs = [s for s in specs if s.key.startswith("train_")]
     assert len(train_specs) == 16  # 5 core 10% + 2 ablations 10% + 4 audio 10% + 5 core 25%
+    assert len(specs) == 49  # Well below Juno's 100-job queue limit
+    assert "eval_vis_real_imu_25pct" in by_key and "eval_vis_video_only_25pct" in by_key
+    for sk in ("eval_stitch_10pct", "eval_stitch_25pct"):
+        assert sk in by_key
+        assert by_key[sk].nice == 0
+        assert by_key[sk].export_vars["ALL_CHECKPOINTS"] == "1"
+        assert "MACHINE_DEVBENCH_DIR" in by_key[sk].export_vars
+        assert "BENCH_ROOT" not in by_key[sk].export_vars
 
     for s in specs:
         assert (repo_root / s.script_rel).is_file(), f"Missing sbatch script: {s.script_rel}"

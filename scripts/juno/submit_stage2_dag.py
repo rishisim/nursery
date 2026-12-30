@@ -167,7 +167,7 @@ def build_stage2_dag_specs(
             with_vision_eval=True,
         )
 
-    # Rung 4 (Q5) Full-20k Bidirectional + Random-Init Model Stitching (real_imu <-> video_only).
+    # Rung 4 (Q5) Full-Trajectory (2k -> 20k) Bidirectional + Random-Init Model Stitching (real_imu <-> video_only).
     imu_10_dir = f"{s2_10}/stage2_joint_real_imu_10pct_s{seed}"
     vid_10_dir = f"{s2_10}/stage2_joint_video_only_10pct_s{seed}"
     stitch_tag = f"stage2_10pct_rung4_stitching_s{seed}"
@@ -182,9 +182,10 @@ def build_stage2_dag_specs(
                 "CHECKPOINTS": f"{vid_10_dir}:{imu_10_dir}",
                 "STITCH_SOURCE_CHECKPOINTS": f"{imu_10_dir}:{vid_10_dir}",
                 "STITCH_INCLUDE_RANDOM": "1",
+                "ALL_CHECKPOINTS": "1",
                 "BABYVIEW_VAL": "1",
                 "BABYVIEW_PREFIX_TIER": "10%",
-                "BENCH_ROOT": bench_root,
+                "MACHINE_DEVBENCH_DIR": f"{bench_root}/machine_devbench",
                 "EVAL_TAG": stitch_tag,
                 "OUT_DIR": f"{runs_base}/eval/{stitch_tag}",
                 "SEED": str(seed),
@@ -238,15 +239,15 @@ def build_stage2_dag_specs(
             with_vision_eval=vis_ev,
         )
 
-    # 4. Wave 2: 25% Stage 2 Unique-Hour Scaling Curve 5-Arm Matrix.
+    # 4. Wave 2: 25% Stage 2 Unique-Hour Scaling Curve 5-Arm Matrix + Rung 4 Stitching.
     core_25_arms = (
-        ("real_imu", "imu-25p", 180),
-        ("video_only", "vid-25p", 182),
-        ("optical_flow", "flw-25p", 185),
-        ("placebo_noise", "plc-25p", 188),
-        ("time_shift", "shf-25p", 190),
+        ("real_imu", "imu-25p", 180, True),
+        ("video_only", "vid-25p", 182, True),
+        ("optical_flow", "flw-25p", 185, False),
+        ("placebo_noise", "plc-25p", 188, False),
+        ("time_shift", "shf-25p", 190, False),
     )
-    for arm, short, nice in core_25_arms:
+    for arm, short, nice, vis_ev in core_25_arms:
         _add_train_and_evals(
             slug=f"{arm}_25pct",
             short=short,
@@ -256,8 +257,34 @@ def build_stage2_dag_specs(
             study_root=s2_25,
             run_dir_name=f"stage2_joint_{arm}_25pct_s{seed}",
             nice=nice,
-            with_vision_eval=False,
+            with_vision_eval=vis_ev,
         )
+
+    imu_25_dir = f"{s2_25}/stage2_joint_real_imu_25pct_s{seed}"
+    vid_25_dir = f"{s2_25}/stage2_joint_video_only_25pct_s{seed}"
+    stitch_25_tag = f"stage2_25pct_rung4_stitching_s{seed}"
+    _add(
+        SlurmJobSpec(
+            key="eval_stitch_25pct",
+            job_name="evl-stitch25",
+            script_rel="scripts/juno/eval_language.sbatch",
+            nice=0,
+            export_vars={
+                "CONFIG": "configs/eval/language.yaml",
+                "CHECKPOINTS": f"{vid_25_dir}:{imu_25_dir}",
+                "STITCH_SOURCE_CHECKPOINTS": f"{imu_25_dir}:{vid_25_dir}",
+                "STITCH_INCLUDE_RANDOM": "1",
+                "ALL_CHECKPOINTS": "1",
+                "BABYVIEW_VAL": "1",
+                "BABYVIEW_PREFIX_TIER": "25%",
+                "MACHINE_DEVBENCH_DIR": f"{bench_root}/machine_devbench",
+                "EVAL_TAG": stitch_25_tag,
+                "OUT_DIR": f"{runs_base}/eval/{stitch_25_tag}",
+                "SEED": str(seed),
+            },
+            depends_on=("train_real_imu_25pct", "train_video_only_25pct"),
+        )
+    )
 
     # 5. Nested 50% -> 100% Download & Cache Pipeline (CPU normal partition).
     _add(
