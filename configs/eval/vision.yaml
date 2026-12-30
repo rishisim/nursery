@@ -67,7 +67,7 @@ depth:
   stereo_dataset: ""
   stereo_height: 256
   stereo_width: 256
-  stereo_encoding_mode: "pair_in_context"
+  stereo_encoding_mode: "single_frame"
   stereo_feature_norm: "layernorm"
   stereo_zoom_iters: 2
   stereo_max_pairs: null

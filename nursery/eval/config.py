@@ -117,7 +117,7 @@ class DepthEvalConfig:
     stereo_dataset: str = ""
     stereo_height: int = 256
     stereo_width: int = 256
-    stereo_encoding_mode: StereoEncodingSetting = "pair_in_context"
+    stereo_encoding_mode: StereoEncodingSetting = "single_frame"
     stereo_feature_norm: EvalFeatureNorm = "layernorm"
     stereo_zoom_iters: int = 2
     stereo_max_pairs: int | None = None
