@@ -1,0 +1,19 @@
+# Stage 2 v2: Developmental Joint + Game ④ Bidirectional 16 kHz Raw Audio (Video <-> Audio)
+# Pairs Track 1 (World Carving), Track 2 (Pure Causal LM), Track 3 (Causal Norton), and
+# Game ④ bidirectional Video <-> Audio latent cross-prediction (zero audio at unplugged eval).
+# Control audio arms via: --audio-arm real_audio | time_shift | placebo_noise
+
+base: stage2_joint.yaml
+
+data:
+  audio_arm: "real_audio"
+
+model:
+  audio_enabled: true
+
+loss:
+  audio_to_video_weight: 0.5
+  video_to_audio_weight: 0.5
+
+train:
+  out_dir: "outputs/runs/regime_a_stage2_audio"

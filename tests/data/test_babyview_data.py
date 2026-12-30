@@ -7,9 +7,9 @@ import csv
 import hashlib
 import io
 import json
-from pathlib import Path
 import stat
 import zipfile
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -36,7 +36,11 @@ from nursery.data.babyview_transcripts import (
     is_naming_utterance,
     load_transcripts_by_video,
 )
-from nursery.data.media_probe import _detect_gpmf_in_streams, _parse_ffmpeg_stream_tags, probe_imu_zip
+from nursery.data.media_probe import (
+    _detect_gpmf_in_streams,
+    _parse_ffmpeg_stream_tags,
+    probe_imu_zip,
+)
 
 
 def test_parse_percent_english_variants():
@@ -271,3 +275,60 @@ def test_token_level_transcripts_grouped_and_confidence_filtered(tmp_path: Path)
     naming, non_naming = classify_utterances(utts, min_confidence=0.5)
     assert naming.tolist() == [10.0]
     assert non_naming.tolist() == [25.0]
+
+
+def test_databrary_jwt_expiry_and_dmsp_safe_tier_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from urllib.error import HTTPError
+
+    from nursery.data.babyview_download import (
+        classify_download_exception,
+        inspect_jwt_expiry_seconds,
+        probe_databrary_tier_one,
+    )
+
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"sub": "SECRET_USER_999", "exp": 2000.0}).encode("utf-8"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+    fake_jwt = f"{header}.{payload}.SECRET_SIGNATURE"
+
+    exp_live = inspect_jwt_expiry_seconds(fake_jwt, now_epoch=1500.0)
+    assert exp_live == {"is_jwt": True, "has_exp": True, "expired": False, "remaining_sec": 500.0}
+    assert "SECRET" not in json.dumps(exp_live)
+
+    exp_dead = inspect_jwt_expiry_seconds(fake_jwt, now_epoch=2500.0)
+    assert exp_dead["expired"] is True and exp_dead["remaining_sec"] == -500.0
+
+    http_403 = HTTPError("https://api.databrary.org/secret/url", 403, "Forbidden", hdrs=None, fp=None)  # type: ignore[arg-type]
+    code_str = classify_download_exception(http_403, stage="resolve_link")
+    assert code_str == "HTTP_403@resolve_link"
+    assert "secret" not in code_str
+
+    def _raise_403(_link: str, _tok: str, *, timeout: int = 30) -> str:
+        raise HTTPError(f"https://api.databrary.org/secret/{timeout}", 403, "Forbidden", hdrs=None, fp=None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("nursery.data.babyview_download.resolve_databrary_presigned_url", _raise_403)
+    recs = [
+        {
+            "unique_video_id": "recSUPERSECRET77",
+            "prefix_tier": "50%",
+            "databrary_source_link": "https://databrary.org/volume/1882/session/99999/file/88888",
+        }
+    ]
+    report = probe_databrary_tier_one(
+        recordings=recs,
+        staging_root=tmp_path,
+        probe_tier="50%",
+        access_token=fake_jwt,
+        refresh_token=None,
+        download_one=False,
+    )
+    serialized = json.dumps(report)
+    assert report["status"] == "failed_resolve_HTTP_403"
+    assert report["stages"]["resolve_link"] == "HTTP_403"
+    assert "recSUPERSECRET77" not in serialized
+    assert "SECRET_USER_999" not in serialized
+    assert "SECRET_SIGNATURE" not in serialized
+    assert "99999" not in serialized

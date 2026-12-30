@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 import numpy as np
 
+from nursery.data.audio_cache import AUDIO_NUM_CHANNELS, DEFAULT_AUDIO_HZ
 from nursery.data.babyview_transcripts import load_transcripts_by_video
 from nursery.data.flow_cache import DEFAULT_FLOW_HZ, FLOW_NUM_CHANNELS
 from nursery.data.imu_cache import DEFAULT_IMU_HZ, IMU_NUM_CHANNELS
@@ -51,7 +52,20 @@ VALID_CONTROL_ARMS: tuple[ControlArm, ...] = (
     "placebo_noise",
     "time_shift",
 )
+AudioArm = Literal["none", "real_audio", "time_shift", "placebo_noise"]
+VALID_AUDIO_ARMS: tuple[AudioArm, ...] = (
+    "none",
+    "real_audio",
+    "time_shift",
+    "placebo_noise",
+)
 TIER_ORDER: tuple[str, ...] = ("10%", "25%", "50%", "100%")
+
+
+def _dir_has_npy(path: Path | None) -> bool:
+    return path is not None and path.is_dir() and any(
+        not p.name.startswith(".") for p in path.glob("*.npy")
+    )
 
 
 def configure_worker_threads() -> None:
@@ -102,6 +116,7 @@ def resolve_tier_cache_paths(staging_root: Path, prefix_tier: str | None) -> dic
         "tier_dir": tier_dir,
         "imu_stats_json": tier_dir / "imu_stats.json",
         "flow_stats_json": tier_dir / "flow_stats.json",
+        "audio_stats_json": tier_dir / "audio_stats.json",
         "tokenizer_json": tier_dir / "bpe_tokenizer.json",
         "freq_buckets_json": tier_dir / "word_freq_buckets.json",
     }
@@ -272,6 +287,7 @@ class StretchDatasetConfig:
     """Configuration for contiguous 60-second stretch sampling."""
 
     control_arm: ControlArm = "real_imu"
+    audio_arm: AudioArm = "none"
     stretch_sec: float = 60.0
     clips_per_stretch: int = 8
     frames_per_clip: int = 6
@@ -280,10 +296,12 @@ class StretchDatasetConfig:
     width: int = 144
     imu_hz: float = DEFAULT_IMU_HZ
     flow_hz: float = DEFAULT_FLOW_HZ
+    audio_hz: float = DEFAULT_AUDIO_HZ
     max_utterances: int = 16
     max_utt_tokens: int = 32
     min_transcript_conf: float = 0.5
     time_shift_min_sec: float = 30.0
+    enforce_common_caches: bool = True
     seed: int = 0
 
     @property
@@ -293,6 +311,10 @@ class StretchDatasetConfig:
     @property
     def action_samples_per_clip(self) -> int:
         return max(8, round(self.clip_duration_sec * self.imu_hz))
+
+    @property
+    def audio_samples_per_clip(self) -> int:
+        return max(8, round(self.clip_duration_sec * self.audio_hz))
 
 
 def _deterministic_seed(*parts: Any) -> int:
@@ -323,10 +345,12 @@ class BabyViewStretchDataset:
         video_dir: Path,
         imu_cache_dir: Path | None = None,
         flow_cache_dir: Path | None = None,
+        audio_cache_dir: Path | None = None,
         transcript_csv: Path | None = None,
         tokenizer_json: Path | None = None,
         imu_stats_json: Path | None = None,
         flow_stats_json: Path | None = None,
+        audio_stats_json: Path | None = None,
         freq_buckets_json: Path | None = None,
         split: str = "train",
         prefix_tier: str | None = "10%",
@@ -337,16 +361,33 @@ class BabyViewStretchDataset:
         self.config = config or StretchDatasetConfig()
         if self.config.control_arm not in VALID_CONTROL_ARMS:
             raise ValueError(f"Unsupported control_arm: {self.config.control_arm}")
+        if self.config.audio_arm not in VALID_AUDIO_ARMS:
+            raise ValueError(f"Unsupported audio_arm: {self.config.audio_arm}")
         self.split = split
         self.prefix_tier = prefix_tier
         self.video_dir = Path(video_dir)
         self.imu_cache_dir = Path(imu_cache_dir) if imu_cache_dir else None
         self.flow_cache_dir = Path(flow_cache_dir) if flow_cache_dir else None
+        self.audio_cache_dir = Path(audio_cache_dir) if audio_cache_dir else None
         self._video_decoder = video_decoder
 
         manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
         tiers = allowed_prefix_tiers(prefix_tier)
         allowed_rec_set = frozenset(allowed_recording_ids) if allowed_recording_ids is not None else None
+
+        # Enforce uniform .mp4 + IMU + flow (+ audio when active) eligibility across all arms
+        # so every control arm trains on the exact same recording and stretch set.
+        require_imu = (self.config.control_arm in ("real_imu", "time_shift")) or (
+            self.config.enforce_common_caches and _dir_has_npy(self.imu_cache_dir)
+        )
+        require_flow = (self.config.control_arm == "optical_flow") or (
+            self.config.enforce_common_caches and _dir_has_npy(self.flow_cache_dir)
+        )
+        require_audio = (self.config.audio_arm in ("real_audio", "time_shift")) or (
+            self.config.enforce_common_caches
+            and self.config.audio_arm != "none"
+            and _dir_has_npy(self.audio_cache_dir)
+        )
 
         self.recordings: list[dict[str, Any]] = []
         for rec in manifest.get("recordings", []):
@@ -365,13 +406,12 @@ class BabyViewStretchDataset:
                 continue
             imu_path = self.imu_cache_dir / f"{uvid}.npy" if self.imu_cache_dir else None
             flow_path = self.flow_cache_dir / f"{uvid}.npy" if self.flow_cache_dir else None
-            if self.config.control_arm in ("real_imu", "time_shift") and (
-                imu_path is None or not imu_path.is_file()
-            ):
+            audio_path = self.audio_cache_dir / f"{uvid}.npy" if self.audio_cache_dir else None
+            if require_imu and (imu_path is None or not imu_path.is_file()):
                 continue
-            if self.config.control_arm == "optical_flow" and (
-                flow_path is None or not flow_path.is_file()
-            ):
+            if require_flow and (flow_path is None or not flow_path.is_file()):
+                continue
+            if require_audio and (audio_path is None or not audio_path.is_file()):
                 continue
             self.recordings.append(
                 {
@@ -379,12 +419,14 @@ class BabyViewStretchDataset:
                     "video_path": vid_path,
                     "imu_path": imu_path,
                     "flow_path": flow_path,
+                    "audio_path": audio_path,
                     "duration_sec": dur,
                 }
             )
 
         self.imu_mean, self.imu_std = self._load_stats(imu_stats_json, IMU_NUM_CHANNELS)
         self.flow_mean, self.flow_std = self._load_stats(flow_stats_json, FLOW_NUM_CHANNELS)
+        self.audio_mean, self.audio_std = self._load_stats(audio_stats_json, AUDIO_NUM_CHANNELS)
 
         self.tokenizer = load_bpe_tokenizer(tokenizer_json) if tokenizer_json and tokenizer_json.is_file() else None
         self.frequent_words: frozenset[str] = frozenset()
@@ -595,18 +637,101 @@ class BabyViewStretchDataset:
 
         return tokens, lengths, onsets, valid, buckets
 
+    def _load_audio_for_clips(
+        self,
+        rec_idx: int,
+        clip_starts_abs: np.ndarray,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        cfg = self.config
+        m_clips = cfg.clips_per_stretch
+        l_aud = cfg.audio_samples_per_clip
+        clip_dur = cfg.clip_duration_sec
+        rec = self.recordings[rec_idx]
+
+        if cfg.audio_arm == "placebo_noise":
+            return rng.standard_normal((m_clips, AUDIO_NUM_CHANNELS, l_aud)).astype(np.float32)
+
+        aud_arr = np.load(rec["audio_path"], mmap_mode="r")
+        if cfg.audio_arm == "real_audio":
+            return np.stack(
+                [
+                    slice_and_resample_series(
+                        aud_arr,
+                        src_hz=cfg.audio_hz,
+                        start_sec=float(t0),
+                        duration_sec=clip_dur,
+                        target_len=l_aud,
+                        mean=self.audio_mean,
+                        std=self.audio_std,
+                    )
+                    for t0 in clip_starts_abs
+                ],
+                axis=0,
+            )
+
+        # audio_arm == "time_shift": non-wrapping linear shift with yoked cross-video fallback.
+        out = np.zeros((m_clips, AUDIO_NUM_CHANNELS, l_aud), dtype=np.float32)
+        dur = rec["duration_sec"]
+        yoke_arr: np.ndarray | None = None
+        yoke_dur: float = 0.0
+        for i, t0 in enumerate(clip_starts_abs):
+            shifted_t0 = compute_non_wrapping_shift_start(
+                clip_start_sec=float(t0),
+                clip_duration_sec=clip_dur,
+                video_duration_sec=dur,
+                min_shift_sec=cfg.time_shift_min_sec,
+                rng=rng,
+            )
+            if shifted_t0 is not None:
+                out[i] = slice_and_resample_series(
+                    aud_arr,
+                    src_hz=cfg.audio_hz,
+                    start_sec=shifted_t0,
+                    duration_sec=clip_dur,
+                    target_len=l_aud,
+                    mean=self.audio_mean,
+                    std=self.audio_std,
+                )
+            else:
+                if yoke_arr is None:
+                    if len(self.recordings) > 1:
+                        other_idx = int(rng.integers(0, len(self.recordings) - 1))
+                        if other_idx >= rec_idx:
+                            other_idx += 1
+                        yoke_rec = self.recordings[other_idx]
+                        yoke_arr = np.load(yoke_rec["audio_path"], mmap_mode="r")
+                        yoke_dur = yoke_rec["duration_sec"]
+                    else:
+                        yoke_arr = aud_arr
+                        yoke_dur = dur
+                yoke_max = max(0.0, yoke_dur - clip_dur)
+                yoke_t0 = float(rng.uniform(0.0, yoke_max)) if yoke_max > 0 else 0.0
+                out[i] = slice_and_resample_series(
+                    yoke_arr,
+                    src_hz=cfg.audio_hz,
+                    start_sec=yoke_t0,
+                    duration_sec=clip_dur,
+                    target_len=l_aud,
+                    mean=self.audio_mean,
+                    std=self.audio_std,
+                )
+        return out
+
     def __getitem__(self, index: int) -> dict[str, np.ndarray]:
         cfg = self.config
         rec_idx, base_start = self.stretches[index]
         rec = self.recordings[rec_idx]
-        rng = np.random.default_rng(
-            _deterministic_seed(cfg.seed, self._current_epoch(), index, cfg.control_arm)
-        )
+        cur_epoch = self._current_epoch()
+        # Separate window-jitter RNG from control_arm/audio_arm RNGs so all arms
+        # sample bit-identical video frame timestamps and caregiver utterances per batch.
+        window_rng = np.random.default_rng(_deterministic_seed(cfg.seed, cur_epoch, index, "window"))
+        action_rng = np.random.default_rng(_deterministic_seed(cfg.seed, cur_epoch, index, cfg.control_arm))
 
         # Apply small random start jitter during training while staying inside [0, dur - stretch_sec].
         max_stretch_start = max(0.0, rec["duration_sec"] - cfg.stretch_sec)
         if self.split == "train" and max_stretch_start > 0.0:
-            jitter = float(rng.uniform(-0.25 * cfg.stretch_sec, 0.25 * cfg.stretch_sec))
+            jitter = float(window_rng.uniform(-0.25 * cfg.stretch_sec, 0.25 * cfg.stretch_sec))
             stretch_start = float(np.clip(base_start + jitter, 0.0, max_stretch_start))
         else:
             stretch_start = base_start
@@ -630,12 +755,12 @@ class BabyViewStretchDataset:
 
         frames_flat = self._decode_frames(rec["video_path"], all_frame_ts)
         frames = frames_flat.reshape(m_clips, k_frames, 3, cfg.height, cfg.width)
-        action = self._load_action_for_clips(rec_idx, clip_starts_abs, rng)
+        action = self._load_action_for_clips(rec_idx, clip_starts_abs, action_rng)
         utt_tokens, utt_lengths, utt_onsets, utt_valid, utt_buckets = self._load_utterances(
             rec["unique_video_id"], stretch_start
         )
 
-        return {
+        sample: dict[str, np.ndarray] = {
             "frames": frames,
             "action": action,
             "clip_start_sec": rel_starts.astype(np.float32),
@@ -646,3 +771,9 @@ class BabyViewStretchDataset:
             "utt_valid": utt_valid,
             "utt_freq_bucket": utt_buckets,
         }
+        if cfg.audio_arm != "none":
+            audio_rng = np.random.default_rng(
+                _deterministic_seed(cfg.seed, cur_epoch, index, "audio", cfg.audio_arm)
+            )
+            sample["audio"] = self._load_audio_for_clips(rec_idx, clip_starts_abs, audio_rng)
+        return sample

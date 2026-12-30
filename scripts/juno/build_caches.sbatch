@@ -36,12 +36,20 @@ MANIFEST="${MANIFEST:-${STAGING_ROOT}/manifests/babyview_nested_prefix_manifest.
 PREFIX_TIER="${PREFIX_TIER:-25%}"
 TIER_SLUG="${PREFIX_TIER//%/pct}"
 WORKERS="${SLURM_CPUS_PER_TASK:-16}"
+WITH_AUDIO="${WITH_AUDIO:-1}"
 
 mkdir -p "${STAGING_ROOT}/logs" "${STAGING_ROOT}/caches/tiers/${TIER_SLUG}"
+chmod 700 "${STAGING_ROOT}/logs" "${STAGING_ROOT}/caches/tiers/${TIER_SLUG}"
+
+EXTRA_ARGS=()
+if [[ "${WITH_AUDIO}" == "1" ]]; then
+    EXTRA_ARGS+=(--with-audio)
+fi
 
 PYTHONPATH="${REPO_DIR}" "${PY}" "${REPO_DIR}/scripts/build_caches.py" \
     --manifest "${MANIFEST}" \
     --staging-root "${STAGING_ROOT}" \
     --prefix-tier "${PREFIX_TIER}" \
     --workers "${WORKERS}" \
+    "${EXTRA_ARGS[@]}" \
     "$@"

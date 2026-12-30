@@ -74,7 +74,7 @@ def compute_track3_ramp(step: int, *, start_step: int, end_step: int) -> float:
     return float(step - start_step) / float(end_step - start_step)
 
 
-_NO_DECAY_TOKEN_PARAMS = frozenset({"mask_token", "null_tokens"})
+_NO_DECAY_TOKEN_PARAMS = frozenset({"mask_token", "null_tokens", "audio_mask_token"})
 
 
 def build_param_groups(modules: list[nn.Module], weight_decay: float) -> list[dict[str, Any]]:
@@ -300,6 +300,31 @@ class Trainer:
             total = total + lc.inverse_weight * l_inv
             if lc.inverse_weight > 0.0:
                 metrics["loss_inverse"] = _safe_float(l_inv)
+
+        if "loss_audio_to_video" in out:
+            l_a2v = out["loss_audio_to_video"].float()
+            total = total + lc.audio_to_video_weight * l_a2v
+            if lc.audio_to_video_weight > 0.0:
+                metrics["loss_audio_to_video"] = _safe_float(l_a2v)
+
+        if "loss_video_to_audio" in out:
+            l_v2a = out["loss_video_to_audio"].float()
+            total = total + lc.video_to_audio_weight * l_v2a
+            if lc.video_to_audio_weight > 0.0:
+                metrics["loss_video_to_audio"] = _safe_float(l_v2a)
+
+        if "z_audio" in out:
+            z_aud = out["z_audio"]
+            loss_aud_sig = self.sigreg(z_aud.unsqueeze(1), batch_scale=sigreg_scale)
+            total = total + lc.sigreg_weight * loss_aud_sig
+            z_aud_det = z_aud.detach().float()
+            aud_std = (
+                z_aud_det.std(dim=0, unbiased=False).mean()
+                if z_aud_det.shape[0] >= 2
+                else torch.zeros((), device=z_aud_det.device, dtype=torch.float32)
+            )
+            metrics["loss_audio_sigreg"] = _safe_float(loss_aud_sig)
+            metrics["audio_z_std"] = _safe_float(aud_std)
 
         if self.config.train.stage == "world_carving":
             # Keep vision.align_proj in the autograd graph with exact zero gradient

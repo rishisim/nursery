@@ -388,6 +388,10 @@ def evaluate_babyview_validation(
             _add_weighted("loss_pixel_anchor", float(out["loss_pixel_anchor"].float().item()), clip_w)
         if "loss_inverse" in out:
             _add_weighted("loss_inverse", float(out["loss_inverse"].float().item()), clip_w)
+        if "loss_audio_to_video" in out:
+            _add_weighted("loss_audio_to_video", float(out["loss_audio_to_video"].float().item()), clip_w)
+        if "loss_video_to_audio" in out:
+            _add_weighted("loss_video_to_audio", float(out["loss_video_to_audio"].float().item()), clip_w)
         if "lm_loss" in out and learner.language is not None and "utt_tokens" in batch:
             n_lm_tok = _count_valid_lm_tokens(
                 batch["utt_tokens"],

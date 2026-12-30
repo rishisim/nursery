@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Sampler
 
 from nursery.data.stretch_dataset import (
+    VALID_AUDIO_ARMS,
     VALID_CONTROL_ARMS,
     BabyViewStretchDataset,
     configure_worker_threads,
@@ -54,10 +55,12 @@ def resolve_staging_data_overrides(
         "video_dir": str(video_dir),
         "imu_cache_dir": str(staging_root / "caches" / "imu_200hz"),
         "flow_cache_dir": str(staging_root / "caches" / "flow_15hz"),
+        "audio_cache_dir": str(staging_root / "caches" / "audio_16khz"),
         "transcript_csv": str(staging_root / "transcripts" / "babyview-transcripts-2025.2.csv"),
         "tokenizer_json": str(tier_paths["tokenizer_json"]),
         "imu_stats_json": str(tier_paths["imu_stats_json"]),
         "flow_stats_json": str(tier_paths["flow_stats_json"]),
+        "audio_stats_json": str(tier_paths["audio_stats_json"]),
         "freq_buckets_json": str(tier_paths["freq_buckets_json"]),
     }
     if existing_data is None:
@@ -160,6 +163,36 @@ def _trim_metrics_after_step(metrics_path: Path, max_step: int) -> None:
         os.replace(tmp_path, metrics_path)
 
 
+def _verify_resume_compatibility(cfg: Any, resume_ckpt: Path) -> None:
+    """Prevent accidental --auto-resume collisions between distinct ablations/arms."""
+    meta_path = Path(resume_ckpt) / "meta.json"
+    if not meta_path.is_file():
+        return
+    saved = json.loads(meta_path.read_text(encoding="utf-8")).get("config", {})
+    sd, sm, sl, st = (
+        saved.get("data", {}),
+        saved.get("model", {}),
+        saved.get("loss", {}),
+        saved.get("train", {}),
+    )
+    checks = (
+        ("train.stage", st.get("stage"), cfg.train.stage),
+        ("data.control_arm", sd.get("control_arm"), cfg.data.control_arm),
+        ("data.audio_arm", sd.get("audio_arm", "none"), cfg.data.audio_arm),
+        ("model.audio_enabled", sm.get("audio_enabled", False), cfg.model.audio_enabled),
+        ("model.use_pixel_anchor", sm.get("use_pixel_anchor", False), cfg.model.use_pixel_anchor),
+        ("model.use_inverse_head", sm.get("use_inverse_head", False), cfg.model.use_inverse_head),
+        ("loss.norton_use_dustbin", sl.get("norton_use_dustbin", True), cfg.loss.norton_use_dustbin),
+    )
+    for field_name, saved_val, cur_val in checks:
+        if saved_val is not None and saved_val != cur_val:
+            raise ValueError(
+                f"Refusing to resume incompatible checkpoint at {resume_ckpt}: "
+                f"{field_name} mismatch (checkpoint={saved_val!r} vs current={cur_val!r}). "
+                "Use a distinct --out-dir for each ablation/control arm."
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_worker_threads()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -167,6 +200,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staging-root", type=Path, default=None, help="Root holding manifests/, videos_compact/, caches/")
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--control", type=str, default=None, choices=VALID_CONTROL_ARMS)
+    parser.add_argument("--audio-arm", type=str, default=None, choices=VALID_AUDIO_ARMS)
     parser.add_argument("--prefix-tier", type=str, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -176,6 +210,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-optimizer-states", type=int, default=None)
     parser.add_argument("--precision", type=str, default=None, choices=("bf16", "fp32"))
     parser.add_argument("--grad-checkpointing", action="store_true")
+    parser.add_argument(
+        "--norton-dustbin",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Toggle Causal Norton dustbin (use --no-norton-dustbin for uniform causal InfoNCE comparison).",
+    )
+    parser.add_argument("--use-pixel-anchor", action="store_true", help="Enable Pilot Check 1 pixel-patch anchor.")
+    parser.add_argument("--pixel-anchor-weight", type=float, default=None)
+    parser.add_argument("--use-inverse-head", action="store_true", help="Enable Pilot Check 2 Game ③ inverse head.")
+    parser.add_argument("--inverse-weight", type=float, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument(
         "--auto-resume",
@@ -184,11 +228,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    overrides: dict[str, Any] = {"data": {}, "model": {}, "optim": {}, "train": {}}
+    overrides: dict[str, Any] = {"data": {}, "model": {}, "loss": {}, "optim": {}, "train": {}}
     if args.manifest is not None:
         overrides["data"]["manifest_path"] = str(args.manifest)
     if args.control is not None:
         overrides["data"]["control_arm"] = args.control
+    if args.audio_arm is not None:
+        overrides["data"]["audio_arm"] = args.audio_arm
+        if args.audio_arm == "none":
+            overrides["model"]["audio_enabled"] = False
+            overrides["loss"]["audio_to_video_weight"] = 0.0
+            overrides["loss"]["video_to_audio_weight"] = 0.0
+        else:
+            overrides["model"]["audio_enabled"] = True
     if args.prefix_tier is not None:
         overrides["data"]["prefix_tier"] = args.prefix_tier
     if args.seed is not None:
@@ -207,6 +259,20 @@ def main(argv: list[str] | None = None) -> int:
         overrides["optim"]["precision"] = args.precision
     if args.grad_checkpointing:
         overrides["model"]["grad_checkpointing"] = True
+    if args.norton_dustbin is not None:
+        overrides["loss"]["norton_use_dustbin"] = bool(args.norton_dustbin)
+    if args.use_pixel_anchor:
+        overrides["model"]["use_pixel_anchor"] = True
+        if args.pixel_anchor_weight is None:
+            overrides["loss"]["pixel_anchor_weight"] = 0.05
+    if args.pixel_anchor_weight is not None:
+        overrides["loss"]["pixel_anchor_weight"] = float(args.pixel_anchor_weight)
+    if args.use_inverse_head:
+        overrides["model"]["use_inverse_head"] = True
+        if args.inverse_weight is None:
+            overrides["loss"]["inverse_weight"] = 0.10
+    if args.inverse_weight is not None:
+        overrides["loss"]["inverse_weight"] = float(args.inverse_weight)
 
     cfg = load_experiment_config(args.config, overrides=overrides)
     if args.staging_root is not None:
@@ -227,10 +293,12 @@ def main(argv: list[str] | None = None) -> int:
             video_dir=Path(cfg.data.video_dir),
             imu_cache_dir=Path(cfg.data.imu_cache_dir) if cfg.data.imu_cache_dir else None,
             flow_cache_dir=Path(cfg.data.flow_cache_dir) if cfg.data.flow_cache_dir else None,
+            audio_cache_dir=Path(cfg.data.audio_cache_dir) if cfg.data.audio_cache_dir else None,
             transcript_csv=Path(cfg.data.transcript_csv) if cfg.data.transcript_csv else None,
             tokenizer_json=Path(cfg.data.tokenizer_json) if cfg.data.tokenizer_json else None,
             imu_stats_json=Path(cfg.data.imu_stats_json) if cfg.data.imu_stats_json else None,
             flow_stats_json=Path(cfg.data.flow_stats_json) if cfg.data.flow_stats_json else None,
+            audio_stats_json=Path(cfg.data.audio_stats_json) if cfg.data.audio_stats_json else None,
             freq_buckets_json=Path(cfg.data.freq_buckets_json) if cfg.data.freq_buckets_json else None,
             split="train",
             prefix_tier=cfg.data.prefix_tier,
@@ -283,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         resume_ckpt: Path | None = args.resume
         if resume_ckpt is None and args.auto_resume:
             resume_ckpt = find_latest_resumable_checkpoint(out_dir)
+        if resume_ckpt is not None:
+            _verify_resume_compatibility(cfg, resume_ckpt)
 
         trainer = Trainer(cfg, local_rank=local_rank)
         if resume_ckpt is not None:

@@ -850,3 +850,50 @@ def test_trainer_grad_accum_sigreg_scaling_and_counterfactual_telemetry():
     assert s_single["target_z_std"] == 0.0
     assert -1.0 <= s_single["target_swap_cos"] <= 1.0
     assert -1.0 <= s_single["target_black_cos"] <= 1.0
+
+
+def test_stage2_no_dustbin_and_audio_configs_and_auto_resume_collision_guard(tmp_path: Path):
+    import json
+
+    s2_nodust = load_experiment_config(REPO / "configs" / "stage2_joint_no_dustbin.yaml")
+    assert s2_nodust.train.stage == "developmental_joint"
+    assert s2_nodust.model.language_enabled is True
+    assert s2_nodust.loss.norton_use_dustbin is False
+    assert s2_nodust.train.out_dir != load_experiment_config(REPO / "configs" / "stage2_joint.yaml").train.out_dir
+
+    s2_audio = load_experiment_config(REPO / "configs" / "stage2_joint_audio.yaml")
+    assert s2_audio.model.audio_enabled is True
+    assert s2_audio.data.audio_arm == "real_audio"
+    assert s2_audio.loss.audio_to_video_weight > 0.0
+    assert s2_audio.loss.video_to_audio_weight > 0.0
+
+    with pytest.raises(ValueError, match="audio_enabled"):
+        load_experiment_config(
+            REPO / "configs" / "stage2_joint.yaml",
+            overrides={"data": {"audio_arm": "real_audio"}},
+        )
+
+    from scripts.train import _verify_resume_compatibility
+
+    fake_ckpt = tmp_path / "step_0002000"
+    fake_ckpt.mkdir()
+    s2_default = load_experiment_config(REPO / "configs" / "stage2_joint.yaml")
+    (fake_ckpt / "meta.json").write_text(
+        json.dumps({"step": 2000, "config": s2_default.to_dict()}),
+        encoding="utf-8",
+    )
+
+    # Identical config passes resume verification cleanly.
+    _verify_resume_compatibility(s2_default, fake_ckpt)
+
+    # Mismatched norton_use_dustbin, control_arm, or audio_arm raises ValueError immediately!
+    with pytest.raises(ValueError, match="norton_use_dustbin"):
+        _verify_resume_compatibility(s2_nodust, fake_ckpt)
+    with pytest.raises(ValueError, match="audio_arm"):
+        _verify_resume_compatibility(s2_audio, fake_ckpt)
+    s2_video_only = load_experiment_config(
+        REPO / "configs" / "stage2_joint.yaml",
+        overrides={"data": {"control_arm": "video_only"}},
+    )
+    with pytest.raises(ValueError, match="control_arm"):
+        _verify_resume_compatibility(s2_video_only, fake_ckpt)

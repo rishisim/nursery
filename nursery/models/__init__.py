@@ -1,6 +1,7 @@
 """Factorized Predictive model components for Nursery."""
 
 from nursery.models.action_encoder import ActionEncoder, ActionEncoderConfig
+from nursery.models.audio_encoder import AudioEncoder, AudioEncoderConfig
 from nursery.models.blocks import (
     IsotropicRoPE3D,
     RMSNorm,
@@ -16,6 +17,8 @@ from nursery.models.world_learner import EmbodiedWorldLearner, WorldLearnerConfi
 __all__ = [
     "ActionEncoder",
     "ActionEncoderConfig",
+    "AudioEncoder",
+    "AudioEncoderConfig",
     "CausalLanguageEncoder",
     "CausalVideoEncoder",
     "EmbodiedWorldLearner",

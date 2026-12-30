@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from nursery.data.stretch_dataset import (
+    VALID_AUDIO_ARMS,
     VALID_CONTROL_ARMS,
+    AudioArm,
     ControlArm,
     StretchDatasetConfig,
     allowed_prefix_tiers,
@@ -22,19 +24,22 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class DataConfig:
-    """Data paths, prefix tier, control arm, and stretch sampling settings."""
+    """Data paths, prefix tier, control arm, audio arm, and stretch sampling settings."""
 
     manifest_path: str = ""
     video_dir: str = ""
     imu_cache_dir: str = ""
     flow_cache_dir: str = ""
+    audio_cache_dir: str = ""
     transcript_csv: str = ""
     tokenizer_json: str = ""
     imu_stats_json: str = ""
     flow_stats_json: str = ""
+    audio_stats_json: str = ""
     freq_buckets_json: str = ""
     prefix_tier: str = "10%"
     control_arm: ControlArm = "real_imu"
+    audio_arm: AudioArm = "none"
     stretch_sec: float = 60.0
     clips_per_stretch: int = 8
     frames_per_clip: int = 6
@@ -43,15 +48,18 @@ class DataConfig:
     width: int = 144
     imu_hz: float = 200.0
     flow_hz: float = 15.0
+    audio_hz: float = 50.0
     max_utterances: int = 16
     max_utt_tokens: int = 32
     min_transcript_conf: float = 0.5
     time_shift_min_sec: float = 30.0
+    enforce_common_caches: bool = True
     num_workers: int = 4
 
     def to_stretch_config(self, seed: int) -> StretchDatasetConfig:
         return StretchDatasetConfig(
             control_arm=self.control_arm,
+            audio_arm=self.audio_arm,
             stretch_sec=self.stretch_sec,
             clips_per_stretch=self.clips_per_stretch,
             frames_per_clip=self.frames_per_clip,
@@ -60,10 +68,12 @@ class DataConfig:
             width=self.width,
             imu_hz=self.imu_hz,
             flow_hz=self.flow_hz,
+            audio_hz=self.audio_hz,
             max_utterances=self.max_utterances,
             max_utt_tokens=self.max_utt_tokens,
             min_transcript_conf=self.min_transcript_conf,
             time_shift_min_sec=self.time_shift_min_sec,
+            enforce_common_caches=self.enforce_common_caches,
             seed=seed,
         )
 
@@ -91,6 +101,13 @@ class ModelConfig:
     use_pixel_anchor: bool = False
     use_inverse_head: bool = False
 
+    audio_enabled: bool = False
+    audio_channels: int = 64
+    audio_conv_dim: int = 192
+    audio_tokens: int = 8
+    audio_proj_dim: int = 384
+    detach_audio_target: bool = False
+
     language_enabled: bool = False
     vocab_size: int = DEFAULT_VOCAB_SIZE
     lang_dim: int = 768
@@ -102,6 +119,7 @@ class ModelConfig:
 
     def to_world_learner_config(self) -> WorldLearnerConfig:
         from nursery.models.action_encoder import ActionEncoderConfig
+        from nursery.models.audio_encoder import AudioEncoderConfig
         from nursery.models.language import LanguageEncoderConfig
         from nursery.models.predictor import PredictorConfig
         from nursery.models.vision import VisionEncoderConfig
@@ -134,6 +152,19 @@ class ModelConfig:
             dropout=self.dropout,
             use_pixel_anchor=self.use_pixel_anchor,
             use_inverse_head=self.use_inverse_head,
+            use_audio_prediction=self.audio_enabled,
+            audio_proj_dim=self.audio_proj_dim,
+        )
+        audio_cfg = (
+            AudioEncoderConfig(
+                in_channels=self.audio_channels,
+                pred_dim=self.pred_dim,
+                proj_dim=self.audio_proj_dim,
+                conv_hidden_dim=self.audio_conv_dim,
+                num_tokens=self.audio_tokens,
+            )
+            if self.audio_enabled
+            else None
         )
         lang_cfg = (
             LanguageEncoderConfig(
@@ -154,8 +185,10 @@ class ModelConfig:
             action=action_cfg,
             predictor=pred_cfg,
             language=lang_cfg,
+            audio=audio_cfg,
             game2_visible_ratio=self.game2_visible_ratio,
             detach_pred_target=self.detach_pred_target,
+            detach_audio_target=self.detach_audio_target,
         )
 
 
@@ -180,6 +213,8 @@ class LossConfig:
 
     pixel_anchor_weight: float = 0.0
     inverse_weight: float = 0.0
+    audio_to_video_weight: float = 0.0
+    video_to_audio_weight: float = 0.0
 
     lm_weight: float = 1.0
     norton_weight: float = 1.0
@@ -237,6 +272,8 @@ class ExperimentConfig:
     def validate(self) -> None:
         if self.data.control_arm not in VALID_CONTROL_ARMS:
             raise ValueError(f"Invalid control_arm={self.data.control_arm!r}; expected {VALID_CONTROL_ARMS}")
+        if self.data.audio_arm not in VALID_AUDIO_ARMS:
+            raise ValueError(f"Invalid audio_arm={self.data.audio_arm!r}; expected {VALID_AUDIO_ARMS}")
         allowed_prefix_tiers(self.data.prefix_tier)
         if self.train.stage not in ("world_carving", "developmental_joint"):
             raise ValueError(f"Invalid stage={self.train.stage!r}")
@@ -256,6 +293,14 @@ class ExperimentConfig:
             raise ValueError("pixel_anchor_weight > 0 requires model.use_pixel_anchor=True")
         if self.loss.inverse_weight > 0.0 and not self.model.use_inverse_head:
             raise ValueError("inverse_weight > 0 requires model.use_inverse_head=True")
+        if (self.loss.audio_to_video_weight > 0.0 or self.loss.video_to_audio_weight > 0.0) and (
+            not self.model.audio_enabled
+        ):
+            raise ValueError("audio_to_video_weight/video_to_audio_weight > 0 requires model.audio_enabled=True")
+        if self.model.audio_enabled and self.data.audio_arm == "none":
+            raise ValueError("model.audio_enabled=True requires data.audio_arm != 'none'")
+        if self.data.audio_arm != "none" and not self.model.audio_enabled:
+            raise ValueError("data.audio_arm != 'none' requires model.audio_enabled=True")
         if self.optim.precision not in ("bf16", "fp32"):
             raise ValueError(f"Unsupported precision={self.optim.precision!r}; use 'bf16' or 'fp32'")
         if self.train.checkpoint_every <= 0:

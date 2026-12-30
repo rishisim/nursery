@@ -1,0 +1,11 @@
+# Stage 2 Ablation: Uniform Causal Matching Comparison (norton_use_dustbin: false)
+# Tests whether Causal Norton's ~15% alignable dustbin OT outperforms uniform causal
+# matching across all preceding clips (keeps identical 1-line causal mask, zero dustbin).
+
+base: stage2_joint.yaml
+
+loss:
+  norton_use_dustbin: false
+
+train:
+  out_dir: "outputs/runs/regime_a_stage2_no_dustbin"

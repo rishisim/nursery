@@ -13,15 +13,15 @@ from __future__ import annotations
 
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -95,6 +95,54 @@ def read_secret_from_env_or_file(env_name: str, file_path: Path | None) -> str |
     else:
         cleaned = _normalize_token_text(raw)
     return cleaned or None
+
+
+def inspect_jwt_expiry_seconds(token: str | None, *, now_epoch: float | None = None) -> dict[str, Any]:
+    """Inspect only the numeric ``exp`` claim of a JWT without exposing any token or user fields."""
+    if not token:
+        return {"is_jwt": False, "has_exp": False, "expired": None, "remaining_sec": None}
+    parts = token.split(".")
+    if len(parts) != 3:
+        return {"is_jwt": False, "has_exp": False, "expired": None, "remaining_sec": None}
+    try:
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {"is_jwt": False, "has_exp": False, "expired": None, "remaining_sec": None}
+    exp_val = payload.get("exp")
+    if not isinstance(exp_val, int | float):
+        return {"is_jwt": True, "has_exp": False, "expired": None, "remaining_sec": None}
+    now = float(time.time() if now_epoch is None else now_epoch)
+    rem = round(float(exp_val) - now, 1)
+    return {
+        "is_jwt": True,
+        "has_exp": True,
+        "expired": rem <= 0.0,
+        "remaining_sec": rem,
+    }
+
+
+def classify_download_exception(exc: BaseException, *, stage: str = "download") -> str:
+    """Return a DMSP-safe error code bucket (zero URLs, tokens, paths, or recording IDs)."""
+    if isinstance(exc, HTTPError):
+        return f"HTTP_{int(exc.code)}@{stage}"
+    return f"{type(exc).__name__}@{stage}"
+
+
+def _atomic_write_secret(path: Path | None, secret: str) -> None:
+    """Persist a refreshed token atomically with strict 0o600 permissions if path is provided."""
+    if path is None or not secret:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".partial")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(secret + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        pass
 
 
 def verify_md5(path: Path, expected_hex: str | None = None, expected_base64: str | None = None) -> bool:
@@ -214,7 +262,7 @@ def download_redivis_imu_zip(
     )
     if not verify_md5(dest, rec.get("imu_md5_hex"), rec.get("imu_md5_base64")):
         dest.unlink(missing_ok=True)
-        raise IOError(f"MD5 mismatch after downloading Redivis IMU zip: {fname}")
+        raise OSError(f"MD5 mismatch after downloading Redivis IMU zip: {fname}")
     return dest
 
 
@@ -262,7 +310,7 @@ def find_ffmpeg_binary() -> str:
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and Path(exe).exists():
             return exe
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
     return "ffmpeg"
 
@@ -320,10 +368,19 @@ def transcode_compact_video(
 class _DatabraryTokenBox:
     """Thread-safe holder for Databrary 2.0 access/refresh tokens during parallel downloads."""
 
-    def __init__(self, access_token: str, refresh_token: str | None = None) -> None:
+    def __init__(
+        self,
+        access_token: str,
+        refresh_token: str | None = None,
+        *,
+        access_token_file: Path | None = None,
+        refresh_token_file: Path | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._access = access_token
         self._refresh = refresh_token
+        self._access_file = access_token_file
+        self._refresh_file = refresh_token_file
 
     def get(self) -> str:
         with self._lock:
@@ -337,8 +394,10 @@ class _DatabraryTokenBox:
                 raise PermissionError("Databrary access_token expired and no refresh_token was provided.")
             new_access, new_refresh = refresh_databrary_access_token(self._refresh)
             self._access = new_access
+            _atomic_write_secret(self._access_file, new_access)
             if new_refresh:
                 self._refresh = new_refresh
+                _atomic_write_secret(self._refresh_file, new_refresh)
             return self._access
 
 
@@ -352,10 +411,13 @@ def _download_databrary_with_retry(
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     last_exc: Exception | None = None
+    last_stage = "download"
     for attempt in range(max_attempts):
         tok = token_box.get()
+        stage = "resolve_link"
         try:
             signed_url = resolve_databrary_presigned_url(source_link, tok)
+            stage = "stream_asset"
             _stream_download(
                 signed_url,
                 dest,
@@ -365,21 +427,141 @@ def _download_databrary_with_retry(
             return dest
         except HTTPError as exc:
             last_exc = exc
-            if exc.code == 401:
-                token_box.refresh_if_stale(tok)
-                continue
-            if attempt + 1 < max_attempts:
+            last_stage = stage
+            if exc.code == 401 and stage == "resolve_link":
+                try:
+                    stage = "refresh_token"
+                    token_box.refresh_if_stale(tok)
+                    continue
+                except Exception as ref_exc:
+                    ref_exc._nursery_stage = f"HTTP_401_then_{classify_download_exception(ref_exc, stage=stage)}"  # type: ignore[attr-defined]
+                    raise ref_exc from exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
                 time.sleep(2.0 * (attempt + 1))
                 continue
+            exc._nursery_stage = stage  # type: ignore[attr-defined]
             raise
         except Exception as exc:
             last_exc = exc
+            last_stage = stage
             if attempt + 1 < max_attempts:
                 time.sleep(2.0 * (attempt + 1))
                 continue
+            exc._nursery_stage = stage  # type: ignore[attr-defined]
             raise
     assert last_exc is not None
+    last_exc._nursery_stage = last_stage  # type: ignore[attr-defined]
     raise last_exc
+
+
+def probe_databrary_tier_one(
+    *,
+    recordings: list[dict[str, Any]],
+    staging_root: Path,
+    probe_tier: str,
+    access_token: str | None,
+    refresh_token: str | None,
+    access_token_file: Path | None = None,
+    refresh_token_file: Path | None = None,
+    download_one: bool = True,
+) -> dict[str, Any]:
+    """Safely diagnose Databrary HTTP status on 1 uncached recording in ``probe_tier`` (DMSP #15815).
+
+    Emits strictly aggregate tier counts, token expiry state, and per-stage HTTP status
+    codes — zero tokens, URLs, filenames, or participant/recording identifiers.
+    """
+    compact_dir = staging_root / "videos_compact"
+    vid_dir = staging_root / "videos"
+    tier_recs = [r for r in recordings if str(r.get("prefix_tier") or "") == probe_tier]
+    uncached: list[dict[str, Any]] = []
+    cached_count = 0
+    for rec in tier_recs:
+        comp_path = compact_dir / f"{rec['unique_video_id']}.mp4"
+        if comp_path.is_file() and comp_path.stat().st_size > 0:
+            cached_count += 1
+        else:
+            uncached.append(rec)
+
+    report: dict[str, Any] = {
+        "probe_tier": probe_tier,
+        "tier_total_recordings": len(tier_recs),
+        "tier_cached_compact": cached_count,
+        "tier_missing_compact": len(uncached),
+        "has_access_token": bool(access_token),
+        "has_refresh_token": bool(refresh_token),
+        "access_token_jwt": inspect_jwt_expiry_seconds(access_token),
+        "refresh_token_jwt": inspect_jwt_expiry_seconds(refresh_token),
+        "stages": {},
+    }
+    if not uncached:
+        report["status"] = "tier_already_complete"
+        return report
+    if not access_token:
+        report["status"] = "blocked_missing_access_token"
+        return report
+
+    target = uncached[0]
+    source_link = str(target.get("databrary_source_link") or "")
+    if parse_databrary_link_endpoint(source_link) is None:
+        report["status"] = "invalid_source_link_format"
+        return report
+
+    cur_access = access_token
+    signed_url: str | None = None
+    try:
+        signed_url = resolve_databrary_presigned_url(source_link, cur_access)
+        report["stages"]["resolve_link"] = "HTTP_200"
+    except HTTPError as exc:
+        report["stages"]["resolve_link"] = f"HTTP_{int(exc.code)}"
+        if exc.code == 401 and refresh_token:
+            try:
+                new_acc, new_ref = refresh_databrary_access_token(refresh_token)
+                report["stages"]["refresh_token"] = "HTTP_200"
+                cur_access = new_acc
+                _atomic_write_secret(access_token_file, new_acc)
+                if new_ref:
+                    _atomic_write_secret(refresh_token_file, new_ref)
+                signed_url = resolve_databrary_presigned_url(source_link, cur_access)
+                report["stages"]["resolve_link_after_refresh"] = "HTTP_200"
+            except Exception as ref_exc:  # noqa: BLE001
+                report["stages"]["refresh_token"] = classify_download_exception(ref_exc, stage="refresh")
+                report["status"] = "failed_auth_refresh"
+                return report
+        else:
+            report["status"] = f"failed_resolve_HTTP_{int(exc.code)}"
+            return report
+    except Exception as exc:  # noqa: BLE001
+        report["stages"]["resolve_link"] = classify_download_exception(exc, stage="resolve_link")
+        report["status"] = "failed_resolve"
+        return report
+
+    if not download_one or signed_url is None:
+        report["status"] = "resolve_ok_download_skipped"
+        return report
+
+    raw_path = vid_dir / f"{target['unique_video_id']}.mp4"
+    comp_path = compact_dir / f"{target['unique_video_id']}.mp4"
+    try:
+        http_code, _ = _stream_download(
+            signed_url,
+            raw_path,
+            headers={"User-Agent": DATABRARY_BROWSER_HEADERS["User-Agent"], "Accept": "*/*"},
+            reject_html=True,
+        )
+        report["stages"]["stream_asset"] = f"HTTP_{int(http_code)}"
+        raw_bytes = int(raw_path.stat().st_size)
+        transcode_compact_video(raw_path, comp_path, threads=2)
+        comp_bytes = int(comp_path.stat().st_size)
+        raw_path.unlink(missing_ok=True)
+        report["stages"]["transcode_compact"] = "ok"
+        report["probed_raw_mb"] = round(raw_bytes / (1024.0 * 1024.0), 2)
+        report["probed_compact_mb"] = round(comp_bytes / (1024.0 * 1024.0), 2)
+        report["status"] = "ok_downloaded_and_transcoded_1_video"
+    except Exception as exc:  # noqa: BLE001
+        raw_path.unlink(missing_ok=True)
+        report["stages"]["stream_or_transcode"] = classify_download_exception(exc, stage="stream")
+        report["status"] = "failed_stream_or_transcode"
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -393,12 +575,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-databrary", action="store_true")
     parser.add_argument("--transcripts-only", action="store_true")
     parser.add_argument("--limit", type=int, default=None, help="Download only the first N recordings (e.g. 1 for raw probe)")
+    parser.add_argument("--prefix-tier", type=str, default=None, help="Filter manifest to cumulative prefix tier (10%%, 25%%, 50%%, 100%%)")
+    parser.add_argument("--probe-tier", type=str, default=None, help="Run a safe DMSP-compliant 1-video HTTP diagnostic probe on a tier (e.g. 50%%)")
     parser.add_argument("--compact-transcode", action="store_true", help="Transcode videos after download and keep raw only for #1")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent download/transcode workers (e.g. 4 on compute node)")
     args = parser.parse_args(argv)
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    recs = manifest["recordings"]
+    all_recs = list(manifest["recordings"])
+
+    if args.probe_tier is not None:
+        db_token = read_secret_from_env_or_file("DATABRARY_ACCESS_TOKEN", args.databrary_token_file)
+        db_refresh = read_secret_from_env_or_file("DATABRARY_REFRESH_TOKEN", args.databrary_refresh_token_file)
+        probe_report = probe_databrary_tier_one(
+            recordings=all_recs,
+            staging_root=args.staging_root,
+            probe_tier=args.probe_tier,
+            access_token=db_token,
+            refresh_token=db_refresh,
+            access_token_file=args.databrary_token_file,
+            refresh_token_file=args.databrary_refresh_token_file,
+            download_one=True,
+        )
+        print(json.dumps(probe_report, indent=2, sort_keys=True))
+        return 0 if str(probe_report.get("status", "")).startswith(("ok_", "tier_already_complete")) else 1
+
+    recs = all_recs
+    if args.prefix_tier is not None:
+        from nursery.data.stretch_dataset import allowed_prefix_tiers
+
+        tiers = allowed_prefix_tiers(args.prefix_tier)
+        if tiers is not None:
+            recs = [r for r in recs if r.get("prefix_tier") in tiers]
     if args.limit is not None:
         recs = recs[: args.limit]
 
@@ -415,6 +623,7 @@ def main(argv: list[str] | None = None) -> int:
         "videos_downloaded": 0,
         "videos_reused_compact": 0,
         "video_errors": 0,
+        "video_error_codes": {},
         "transcript_downloaded": False,
         "blocked": [],
     }
@@ -429,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         download_redivis_imu_zip(rec, imu_dir, token)
                         return True
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         if attempt < 2:
                             time.sleep(2.0 * (attempt + 1))
                 return False
@@ -457,7 +666,12 @@ def main(argv: list[str] | None = None) -> int:
                 "DATABRARY_ACCESS_TOKEN missing (Databrary 2.0 uses Bearer access_token from localStorage.getItem('access_token'))"
             )
         else:
-            token_box = _DatabraryTokenBox(db_token, db_refresh)
+            token_box = _DatabraryTokenBox(
+                db_token,
+                db_refresh,
+                access_token_file=args.databrary_token_file,
+                refresh_token_file=args.databrary_refresh_token_file,
+            )
             tr = manifest.get("transcript_asset")
             if tr and tr.get("source_link"):
                 _download_databrary_with_retry(
@@ -468,6 +682,17 @@ def main(argv: list[str] | None = None) -> int:
                 stats["transcript_downloaded"] = True
 
             if not args.transcripts_only:
+                def _record_video_outcome(outcome: str) -> None:
+                    if outcome == "reused":
+                        stats["videos_reused_compact"] += 1
+                    elif outcome == "downloaded":
+                        stats["videos_downloaded"] += 1
+                    else:
+                        stats["video_errors"] += 1
+                        code = outcome.removeprefix("error:")
+                        err_map = stats["video_error_codes"]
+                        err_map[code] = int(err_map.get(code, 0)) + 1
+
                 def _fetch_video(idx: int, rec: dict[str, Any]) -> str:
                     raw_path = vid_dir / f"{rec['unique_video_id']}.mp4"
                     comp_path = compact_dir / f"{rec['unique_video_id']}.mp4"
@@ -481,18 +706,16 @@ def main(argv: list[str] | None = None) -> int:
                             if idx > 0:
                                 raw_path.unlink(missing_ok=True)
                         return "downloaded"
-                    except Exception:
-                        return "error"
+                    except Exception as exc:  # noqa: BLE001
+                        raw_path.unlink(missing_ok=True)
+                        stage = str(getattr(exc, "_nursery_stage", "download"))
+                        if stage.startswith("HTTP_401_then_"):
+                            return f"error:{stage}"
+                        return f"error:{classify_download_exception(exc, stage=stage)}"
 
                 if workers == 1:
                     for idx, rec in enumerate(recs):
-                        res = _fetch_video(idx, rec)
-                        if res == "reused":
-                            stats["videos_reused_compact"] += 1
-                        elif res == "downloaded":
-                            stats["videos_downloaded"] += 1
-                        else:
-                            stats["video_errors"] += 1
+                        _record_video_outcome(_fetch_video(idx, rec))
                 else:
                     tier_totals: dict[str, int] = {}
                     tier_done: dict[str, int] = {}
@@ -506,17 +729,10 @@ def main(argv: list[str] | None = None) -> int:
                             pool.submit(_fetch_video, idx, rec): str(rec.get("prefix_tier") or "")
                             for idx, rec in enumerate(recs)
                         }
-                        done_cnt = 0
-                        for fut in as_completed(fut_to_tier):
+                        for done_cnt, fut in enumerate(as_completed(fut_to_tier), start=1):
                             res = fut.result()
                             t_name = fut_to_tier[fut]
-                            done_cnt += 1
-                            if res == "reused":
-                                stats["videos_reused_compact"] += 1
-                            elif res == "downloaded":
-                                stats["videos_downloaded"] += 1
-                            else:
-                                stats["video_errors"] += 1
+                            _record_video_outcome(res)
                             if t_name:
                                 tier_done[t_name] = tier_done.get(t_name, 0) + 1
                                 if tier_done[t_name] == tier_totals[t_name] and t_name not in tier_announced:

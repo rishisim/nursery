@@ -36,6 +36,8 @@ class PredictorConfig:
     dropout: float = 0.0
     use_pixel_anchor: bool = False
     use_inverse_head: bool = False
+    use_audio_prediction: bool = False
+    audio_proj_dim: int = 384
 
 
 def patchify_rgb_targets(frames_k: Tensor, patch_size: int) -> Tensor:
@@ -117,6 +119,13 @@ class WorldPredictor(nn.Module):
                 nn.SiLU(),
                 nn.Linear(c.pred_dim, 2 * c.action_channels, bias=True),
             )
+
+        self.audio_mask_token: nn.Parameter | None = None
+        self.audio_out_proj: nn.Linear | None = None
+        if c.use_audio_prediction:
+            self.audio_mask_token = nn.Parameter(torch.zeros(1, 1, c.pred_dim))
+            nn.init.trunc_normal_(self.audio_mask_token, std=0.02)
+            self.audio_out_proj = nn.Linear(c.pred_dim, c.audio_proj_dim, bias=False)
 
     def build_rope_coords(
         self,
@@ -255,3 +264,62 @@ class WorldPredictor(nn.Module):
         frame_pool = h_dense.mean(dim=2)  # (B, K, D_v)
         pairs = torch.cat([frame_pool[:, :-1], frame_pool[:, 1:]], dim=-1)
         return self.inverse_head(pairs)
+
+    def predict_audio_from_video(
+        self,
+        *,
+        ctx_h: Tensor,
+        ctx_pos_t: Tensor,
+        ctx_pos_h: Tensor,
+        ctx_pos_w: Tensor,
+        action_tokens: Tensor,
+        num_audio_tokens: int,
+    ) -> dict[str, Tensor]:
+        """Game ④ (Video -> Audio): predict masked audio latents with audio hidden from input."""
+        if self.audio_mask_token is None or self.audio_out_proj is None:
+            raise RuntimeError("Audio prediction head is disabled (use_audio_prediction=False)")
+        if num_audio_tokens <= 0:
+            raise ValueError(f"num_audio_tokens must be > 0, got {num_audio_tokens}")
+
+        bsz = ctx_h.shape[0]
+        device = ctx_h.device
+        n_act = action_tokens.shape[1]
+
+        ctx_tok = self.ctx_in(ctx_h)
+        act_tok = action_tokens + self.action_type_embed
+        aud_queries = self.audio_mask_token.expand(bsz, num_audio_tokens, -1)
+        aud_queries = aud_queries + 0.0 * self.extra_sensory_type_embed + 0.0 * self.mask_token
+
+        ctx_t_f = ctx_pos_t.to(dtype=torch.float32)
+        max_t = (
+            ctx_t_f.amax(dim=1, keepdim=True)
+            if ctx_t_f.shape[1] > 0
+            else torch.ones((bsz, 1), device=device, dtype=torch.float32)
+        )
+        act_t = torch.linspace(0.0, 1.0, n_act, device=device, dtype=torch.float32).unsqueeze(0) * max_t
+        aud_t = (
+            torch.linspace(0.0, 1.0, num_audio_tokens, device=device, dtype=torch.float32).unsqueeze(0) * max_t
+        )
+        act_hw = torch.zeros((bsz, n_act), device=device, dtype=torch.long)
+        aud_hw = torch.zeros((bsz, num_audio_tokens), device=device, dtype=torch.long)
+
+        pos_t = torch.cat([ctx_t_f, act_t, aud_t], dim=1)
+        pos_h = torch.cat([ctx_pos_h, act_hw, aud_hw], dim=1)
+        pos_w = torch.cat([ctx_pos_w, act_hw, aud_hw], dim=1)
+        non_spatial_mask = torch.cat(
+            [
+                torch.zeros((bsz, ctx_pos_t.shape[1]), device=device, dtype=torch.bool),
+                torch.ones((bsz, n_act + num_audio_tokens), device=device, dtype=torch.bool),
+            ],
+            dim=1,
+        )
+
+        rope = self.rope_3d(pos_t, pos_h, pos_w, non_spatial_mask=non_spatial_mask)
+        x = torch.cat([ctx_tok, act_tok, aud_queries], dim=1)
+        for blk in self.blocks:
+            x = blk(x, rope=rope, attn_mask=None)
+        x = self.final_norm(x)
+
+        h_aud_pred = x[:, -num_audio_tokens:]
+        z_aud_pred = self.audio_out_proj(h_aud_pred)
+        return {"z_audio_pred": z_aud_pred, "h_audio_pred": h_aud_pred}

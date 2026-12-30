@@ -338,9 +338,11 @@ def compute_channel_stats(
 
 
 def save_stats_json(path: Path, stats: dict[str, Any]) -> Path:
-    """Atomically write channel statistics JSON."""
+    """Atomically write owner-private ``0o600`` channel statistics JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     tmp = path.with_suffix(path.suffix + ".partial")
     tmp.write_text(json.dumps(stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
     os.replace(tmp, path)
     return path

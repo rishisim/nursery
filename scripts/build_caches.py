@@ -1,4 +1,4 @@
-"""Offline cache builder for Regime A: 200 Hz IMU, 15 Hz Farneback flow, train-only BPE.
+"""Offline cache builder for Regime A: 200 Hz IMU, 15 Hz flow, 16 kHz audio, train-only BPE.
 
 Strict DMSP #15815 compliance:
 - Reads manifests/media strictly from private staging roots outside Git.
@@ -18,6 +18,11 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+from nursery.data.audio_cache import (
+    DEFAULT_AUDIO_HZ,
+    compute_audio_channel_stats,
+    write_audio_cache_file,
+)
 from nursery.data.babyview_transcripts import load_transcripts_by_video
 from nursery.data.flow_cache import (
     DEFAULT_FLOW_HZ,
@@ -77,6 +82,15 @@ def _flow_worker(args: tuple[Path, Path, float | None, float, bool]) -> tuple[st
     vid_path, out_path, dur, hz, overwrite = args
     try:
         meta = write_flow_cache_file(vid_path, out_path, duration_sec=dur, hz=hz, overwrite=overwrite)
+        return ("reused" if meta.get("reused") else "built"), meta
+    except Exception as exc:  # noqa: BLE001
+        return "error", {"error": _sanitize_error_summary(exc)}
+
+
+def _audio_worker(args: tuple[Path, Path, float | None, float, bool]) -> tuple[str, dict[str, Any]]:
+    vid_path, out_path, dur, hz, overwrite = args
+    try:
+        meta = write_audio_cache_file(vid_path, out_path, duration_sec=dur, hz=hz, overwrite=overwrite)
         return ("reused" if meta.get("reused") else "built"), meta
     except Exception as exc:  # noqa: BLE001
         return "error", {"error": _sanitize_error_summary(exc)}
@@ -149,14 +163,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--build-imu", action="store_true")
     parser.add_argument("--build-flow", action="store_true")
+    parser.add_argument("--build-audio", action="store_true", help="Build 16 kHz log-mel audio caches only (unless combined)")
+    parser.add_argument("--with-audio", action="store_true", help="Include 16 kHz log-mel audio caches alongside default pass")
     parser.add_argument("--build-tokenizer", action="store_true")
     parser.add_argument("--vocab-size", type=int, default=DEFAULT_VOCAB_SIZE)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
 
-    run_all = not (args.build_imu or args.build_flow or args.build_tokenizer)
+    run_all = not (args.build_imu or args.build_flow or args.build_audio or args.build_tokenizer)
     do_imu = args.build_imu or run_all
     do_flow = args.build_flow or run_all
+    do_audio = args.build_audio or (run_all and args.with_audio)
     do_tok = args.build_tokenizer or run_all
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -174,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     imu_zip_dir = staging / "imu_zips"
     imu_cache_dir = staging / "caches" / "imu_200hz"
     flow_cache_dir = staging / "caches" / "flow_15hz"
+    audio_cache_dir = staging / "caches" / "audio_16khz"
     tier_paths = resolve_tier_cache_paths(staging, args.prefix_tier)
 
     summary: dict[str, Any] = {
@@ -233,6 +251,30 @@ def main(argv: list[str] | None = None) -> int:
         stats = compute_flow_channel_stats(train_npys)
         save_stats_json(tier_paths["flow_stats_json"], stats)
         summary["flow_cache"] = {**counts, "train_stats_files": stats["num_files"]}
+
+    if do_audio:
+        tasks = []
+        train_npys = []
+        for rec in recs:
+            uvid = str(rec["unique_video_id"])
+            vp = video_dir / f"{uvid}.mp4"
+            if not vp.is_file():
+                continue
+            out_npy = audio_cache_dir / f"{uvid}.npy"
+            tasks.append((vp, out_npy, float(rec.get("duration_sec") or 0.0) or None, DEFAULT_AUDIO_HZ, args.overwrite))
+            if rec.get("split") == "train":
+                train_npys.append(out_npy)
+
+        counts = _run_worker_tasks(_audio_worker, tasks, args.workers)
+        if tasks and (counts["built"] + counts["reused"] == 0):
+            had_catastrophic_failure = True
+        for err in counts.get("errors_sample", []):
+            if err not in all_errors_sample:
+                all_errors_sample.append(err)
+
+        stats = compute_audio_channel_stats(train_npys)
+        save_stats_json(tier_paths["audio_stats_json"], stats)
+        summary["audio_cache"] = {**counts, "train_stats_files": stats["num_files"]}
 
     if do_tok:
         tr_csv = args.transcripts or (staging / "transcripts" / "babyview-transcripts-2025.2.csv")

@@ -156,14 +156,17 @@ def _resolve_babyview_paths(eval_cfg: EvalConfig, ckpt_cfg: ExperimentConfig) ->
         _opt_path(bv.flow_cache_dir)
         or (staging / "caches" / "flow_15hz" if staging else _opt_path(dc.flow_cache_dir))
     )
+    audio_dir = staging / "caches" / "audio_16khz" if staging else _opt_path(dc.audio_cache_dir)
 
     if staging is not None:
         tier = resolve_tier_cache_paths(staging, dc.prefix_tier)
         imu_stats, flow_stats = tier["imu_stats_json"], tier["flow_stats_json"]
+        audio_stats = tier["audio_stats_json"]
         tok_json, freq_json = tier["tokenizer_json"], tier["freq_buckets_json"]
         transcript_csv: Path | None = staging / "transcripts" / "babyview-transcripts-2025.2.csv"
     else:
         imu_stats, flow_stats = _opt_path(dc.imu_stats_json), _opt_path(dc.flow_stats_json)
+        audio_stats = _opt_path(dc.audio_stats_json)
         tok_json, freq_json = _opt_path(dc.tokenizer_json), _opt_path(dc.freq_buckets_json)
         transcript_csv = _opt_path(dc.transcript_csv)
 
@@ -172,8 +175,10 @@ def _resolve_babyview_paths(eval_cfg: EvalConfig, ckpt_cfg: ExperimentConfig) ->
         "video_dir": video_dir,
         "imu_cache_dir": imu_dir,
         "flow_cache_dir": flow_dir,
+        "audio_cache_dir": audio_dir,
         "imu_stats_json": imu_stats,
         "flow_stats_json": flow_stats,
+        "audio_stats_json": audio_stats,
         "tokenizer_json": tok_json,
         "freq_buckets_json": freq_json,
         "transcript_csv": transcript_csv,
@@ -258,10 +263,12 @@ def build_babyview_val_loader(
         video_dir=paths["video_dir"],
         imu_cache_dir=paths["imu_cache_dir"] or fallback_imu_dir,
         flow_cache_dir=paths["flow_cache_dir"] or fallback_flow_dir,
+        audio_cache_dir=paths["audio_cache_dir"],
         transcript_csv=_if_file(paths["transcript_csv"]),
         tokenizer_json=_if_file(paths["tokenizer_json"]),
         imu_stats_json=_if_file(paths["imu_stats_json"]),
         flow_stats_json=_if_file(paths["flow_stats_json"]),
+        audio_stats_json=_if_file(paths["audio_stats_json"]),
         freq_buckets_json=_if_file(paths["freq_buckets_json"]),
         split=bv.split,
         prefix_tier=bv.prefix_tier,

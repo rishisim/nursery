@@ -22,6 +22,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from nursery.models.action_encoder import ActionEncoder, ActionEncoderConfig
+from nursery.models.audio_encoder import AudioEncoder, AudioEncoderConfig
 from nursery.models.language import CausalLanguageEncoder, LanguageEncoderConfig
 from nursery.models.predictor import (
     PredictorConfig,
@@ -45,12 +46,14 @@ class WorldLearnerConfig:
     action: ActionEncoderConfig = field(default_factory=ActionEncoderConfig)
     predictor: PredictorConfig = field(default_factory=PredictorConfig)
     language: LanguageEncoderConfig | None = None
+    audio: AudioEncoderConfig | None = None
     game2_visible_ratio: float = 0.10
     detach_pred_target: bool = False
+    detach_audio_target: bool = False
 
 
 class EmbodiedWorldLearner(nn.Module):
-    """Canonical Core v1 Factorized Predictive Learner."""
+    """Canonical Core v1 / v2 Factorized Predictive Learner."""
 
     def __init__(
         self,
@@ -71,8 +74,12 @@ class EmbodiedWorldLearner(nn.Module):
             CausalLanguageEncoder(c.language) if c.language is not None else None
         )
 
-        # Clean v2 / Regime B / Norton-gated captioning extension hooks (None in v1).
-        self.audio_encoder: nn.Module | None = audio_encoder
+        # Dedicated sensory encoders & Norton-gated captioning extension hooks.
+        self.audio_encoder: nn.Module | None = (
+            audio_encoder
+            if audio_encoder is not None
+            else (AudioEncoder(c.audio) if c.audio is not None else None)
+        )
         self.tactile_encoder: nn.Module | None = tactile_encoder
         self.caption_decoder: nn.Module | None = caption_decoder
 
@@ -100,9 +107,11 @@ class EmbodiedWorldLearner(nn.Module):
         action: Tensor,
         *,
         extra_sensory_tokens: Tensor | None = None,
+        audio_tokens: Tensor | None = None,
+        audio_targets: Tensor | None = None,
         generator: torch.Generator | None = None,
     ) -> dict[str, Tensor]:
-        """Run Track 1 (Game ① Forward + Game ② Visual Track + optional Pilot Checks 1 & 2).
+        """Run Track 1 (Games ①–②, optional Pilot Checks 1–2, and Game ④ Video <-> Audio).
 
         Args:
             frames: ``(N_clips, K, 3, H, W)`` float tensor.
@@ -142,7 +151,14 @@ class EmbodiedWorldLearner(nn.Module):
         fut_h_b = fut_h_1.unsqueeze(0).expand(n_clips, -1)
         fut_w_b = fut_w_1.unsqueeze(0).expand(n_clips, -1)
 
-        # Game ① (Forward): past 100% visible + Δa -> predict 100% masked f_K.
+        if audio_tokens is not None and extra_sensory_tokens is not None:
+            game1_extra: Tensor | None = torch.cat([audio_tokens, extra_sensory_tokens], dim=1)
+        elif audio_tokens is not None:
+            game1_extra = audio_tokens
+        else:
+            game1_extra = extra_sensory_tokens
+
+        # Game ① (Forward): past 100% visible + Δa (+ optional extra sensory) -> predict 100% masked f_K.
         action_tokens = self.action_encoder(action)
         ctx_game1 = h_past.reshape(n_clips, (num_frames - 1) * num_patches, -1)
         pred_game1 = self.predictor(
@@ -154,12 +170,12 @@ class EmbodiedWorldLearner(nn.Module):
             target_pos_t=fut_t_b,
             target_pos_h=fut_h_b,
             target_pos_w=fut_w_b,
-            extra_sensory_tokens=extra_sensory_tokens,
+            extra_sensory_tokens=game1_extra,
             return_pixel_pred=False,
         )
         loss_game1 = F.mse_loss(pred_game1["z_pred"].float(), z_target_full.float())
 
-        # Pass 2 — Game ② (Visual Track): physically mask 90% of f_K, hide Δa (null tokens).
+        # Pass 2 — Game ② (Visual Track): physically mask 90% of f_K, hide Δa & audio (null tokens).
         vis_idx, mask_idx = sample_future_patch_mask(
             n_clips,
             num_patches,
@@ -215,6 +231,52 @@ class EmbodiedWorldLearner(nn.Module):
             inv_target = compute_transition_action_targets(action, num_frames - 1)
             out["loss_inverse"] = F.mse_loss(inv_pred.float(), inv_target.float())
 
+        # Game ④: Bidirectional Video <-> Audio latent cross-prediction (no peeking in either direction).
+        if audio_tokens is not None:
+            out["h_audio"] = audio_tokens
+            empty_ctx_h = h_past[:, :0, :0, :].reshape(n_clips, 0, h_past.shape[-1])
+            empty_coord = torch.zeros((n_clips, 0), device=frames.device, dtype=torch.long)
+            pred_a2v = self.predictor(
+                ctx_h=empty_ctx_h,
+                ctx_pos_t=empty_coord,
+                ctx_pos_h=empty_coord,
+                ctx_pos_w=empty_coord,
+                action_tokens=null_action_tokens,
+                target_pos_t=fut_t_b,
+                target_pos_h=fut_h_b,
+                target_pos_w=fut_w_b,
+                extra_sensory_tokens=audio_tokens,
+                return_pixel_pred=False,
+            )
+            out["z_pred_audio_to_video"] = pred_a2v["z_pred"]
+            out["loss_audio_to_video"] = F.mse_loss(pred_a2v["z_pred"].float(), z_target_full.float())
+
+        if audio_targets is not None and self.predictor.audio_out_proj is not None:
+            out["z_audio"] = audio_targets
+            z_aud_target = audio_targets.detach() if self.config.detach_audio_target else audio_targets
+            full_t, full_h, full_w = build_grid_coords(num_frames, grid_h, grid_w, device=frames.device)
+            pred_v2a = self.predictor.predict_audio_from_video(
+                ctx_h=h_dense.reshape(n_clips, num_frames * num_patches, -1),
+                ctx_pos_t=full_t.unsqueeze(0).expand(n_clips, -1),
+                ctx_pos_h=full_h.unsqueeze(0).expand(n_clips, -1),
+                ctx_pos_w=full_w.unsqueeze(0).expand(n_clips, -1),
+                action_tokens=action_tokens,
+                num_audio_tokens=int(audio_targets.shape[1]),
+            )
+            out["z_pred_video_to_audio"] = pred_v2a["z_audio_pred"]
+            out["loss_video_to_audio"] = F.mse_loss(
+                pred_v2a["z_audio_pred"].float(), z_aud_target.float()
+            )
+        elif self.predictor.audio_mask_token is not None and self.predictor.audio_out_proj is not None:
+            # Keep optional audio head parameters in autograd graph with exact zero gradient if audio is omitted.
+            zero_aud = 0.0 * (
+                self.predictor.audio_mask_token.float().sum()
+                + sum(p.float().sum() for p in self.predictor.audio_out_proj.parameters())
+            )
+            if self.audio_encoder is not None:
+                zero_aud = zero_aud + 0.0 * sum(p.float().sum() for p in self.audio_encoder.parameters())
+            out["loss_game1"] = out["loss_game1"] + zero_aud
+
         return out
 
     def forward(
@@ -228,6 +290,7 @@ class EmbodiedWorldLearner(nn.Module):
         Expects stretch-shaped batch tensors:
         - ``frames``: ``(B, M, K, 3, H, W)``
         - ``action``: ``(B, M, 9, L_a)``
+        - Optional ``audio``: ``(B, M, C_aud, L_aud)``
         - Optional ``utt_tokens``: ``(B, U, L_tok)`` and ``utt_valid``: ``(B, U)``
         """
         frames = batch["frames"]
@@ -236,12 +299,20 @@ class EmbodiedWorldLearner(nn.Module):
         frames_flat = frames.reshape(bsz * m_clips, k_frames, ch, height, width)
         action_flat = action.reshape(bsz * m_clips, action.shape[2], action.shape[3])
 
-        extra_parts: list[Tensor] = []
+        audio_tokens: Tensor | None = None
+        audio_targets: Tensor | None = None
         if self.audio_encoder is not None and "audio" in batch:
             audio = batch["audio"]
             if audio.ndim >= 3 and audio.shape[:2] == (bsz, m_clips):
                 audio = audio.reshape(bsz * m_clips, *audio.shape[2:])
-            extra_parts.append(self.audio_encoder(audio))
+            if hasattr(self.audio_encoder, "encode"):
+                aud_enc = self.audio_encoder.encode(audio)  # type: ignore[operator]
+                audio_tokens = aud_enc["h"]
+                audio_targets = aud_enc["z"]
+            else:
+                audio_tokens = self.audio_encoder(audio)
+
+        extra_parts: list[Tensor] = []
         if self.tactile_encoder is not None and "tactile" in batch:
             tactile = batch["tactile"]
             if tactile.ndim >= 3 and tactile.shape[:2] == (bsz, m_clips):
@@ -257,6 +328,8 @@ class EmbodiedWorldLearner(nn.Module):
             frames_flat,
             action_flat,
             extra_sensory_tokens=extra_tokens,
+            audio_tokens=audio_tokens,
+            audio_targets=audio_targets,
             generator=generator,
         )
         out["clip_embed_stretch"] = out["clip_embed"].reshape(bsz, m_clips, -1)

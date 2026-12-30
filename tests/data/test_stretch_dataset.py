@@ -491,3 +491,120 @@ def test_stretch_dataset_set_epoch_propagates_to_spawned_persistent_workers(tmp_
 
     assert not torch.allclose(batch_e0["action"], batch_e1["action"])
     assert not torch.allclose(batch_e0["frames"], batch_e1["frames"])
+
+
+def test_window_jitter_invariance_common_cache_eligibility_and_audio_arms(tmp_path: Path):
+    from nursery.data.audio_cache import AUDIO_NUM_CHANNELS
+    from nursery.data.stretch_dataset import VALID_AUDIO_ARMS
+
+    fx = _build_synthetic_fixture(tmp_path)
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+
+    # Add corresponding 50 Hz 64-channel audio caches for the existing fixture recordings.
+    recs = json.loads(fx["manifest"].read_text(encoding="utf-8"))["recordings"]
+    for idx, rec in enumerate(recs):
+        dur = float(rec["duration_sec"])
+        t_aud = round(dur * 50.0)
+        aud_arr = np.full((t_aud, AUDIO_NUM_CHANNELS), float(idx + 1), dtype=np.float16)
+        aud_arr[:, 0] = np.linspace(-5.0, 5.0, t_aud, dtype=np.float32).astype(np.float16)
+        np.save(audio_dir / f"{rec['unique_video_id']}.npy", aud_arr)
+
+    # Add two partial train recordings (one missing flow.npy, one missing imu.npy):
+    # uniform cache eligibility MUST exclude both across ALL 5 control arms!
+    for partial_id, has_imu, has_flow in (
+        ("recMISSFLOW004", True, False),
+        ("recMISSIMU0005", False, True),
+    ):
+        (fx["video_dir"] / f"{partial_id}.mp4").write_bytes(b"fake")
+        if has_imu:
+            np.save(fx["imu_dir"] / f"{partial_id}.npy", np.ones((24000, IMU_NUM_CHANNELS), dtype=np.float16))
+        if has_flow:
+            np.save(fx["flow_dir"] / f"{partial_id}.npy", np.ones((1800, FLOW_NUM_CHANNELS), dtype=np.float16))
+        np.save(audio_dir / f"{partial_id}.npy", np.ones((6000, AUDIO_NUM_CHANNELS), dtype=np.float16))
+        recs.append(
+            {"unique_video_id": partial_id, "duration_sec": 120.0, "prefix_tier": "10%", "split": "train"}
+        )
+    fx["manifest"].write_text(json.dumps({"recordings": recs}), encoding="utf-8")
+
+    ref_rec_ids: list[str] | None = None
+    ref_samples: list[dict[str, np.ndarray]] | None = None
+
+    for arm in VALID_CONTROL_ARMS:
+        for aud_arm in VALID_AUDIO_ARMS:
+            cfg = StretchDatasetConfig(
+                control_arm=arm,
+                audio_arm=aud_arm,
+                clips_per_stretch=4,
+                frames_per_clip=4,
+                height=32,
+                width=32,
+                max_utterances=8,
+                max_utt_tokens=16,
+                seed=99,
+            )
+            ds = BabyViewStretchDataset(
+                manifest_path=fx["manifest"],
+                video_dir=fx["video_dir"],
+                imu_cache_dir=fx["imu_dir"],
+                flow_cache_dir=fx["flow_dir"],
+                audio_cache_dir=audio_dir,
+                transcript_csv=fx["transcripts"],
+                tokenizer_json=fx["tokenizer"],
+                split="train",
+                prefix_tier="25%",
+                config=cfg,
+                video_decoder=_fake_decoder,
+            )
+            ds.set_epoch(3)
+            rec_ids = [r["unique_video_id"] for r in ds.recordings]
+            assert "recMISSFLOW004" not in rec_ids
+            assert "recMISSIMU0005" not in rec_ids
+            if ref_rec_ids is None:
+                ref_rec_ids = rec_ids
+                ref_samples = [ds[i] for i in range(len(ds))]
+            else:
+                assert rec_ids == ref_rec_ids
+                assert ref_samples is not None
+                for i in range(len(ds)):
+                    cur = ds[i]
+                    # Exact bit-identical video frames and caregiver utterances across every arm!
+                    assert np.array_equal(cur["frames"], ref_samples[i]["frames"])
+                    assert np.array_equal(cur["utt_tokens"], ref_samples[i]["utt_tokens"])
+                    assert np.array_equal(cur["utt_onset_sec"], ref_samples[i]["utt_onset_sec"])
+                    assert np.array_equal(cur["utt_valid"], ref_samples[i]["utt_valid"])
+
+            sample0 = ds[0]  # recSHORT000001 (64.6 s < 120 s)
+            if aud_arm == "none":
+                assert "audio" not in sample0
+            elif aud_arm == "placebo_noise":
+                assert sample0["audio"].shape[1] == AUDIO_NUM_CHANNELS
+                assert float(np.std(sample0["audio"])) > 0.5
+            elif aud_arm == "real_audio":
+                assert np.allclose(sample0["audio"][:, 1, :], 1.0, atol=1e-2)
+            elif aud_arm == "time_shift":
+                # Short video (<120 s) falls back to yoked recLONG0000002 (ch 1 == 2.0)
+                assert np.allclose(sample0["audio"][:, 1, :], 2.0, atol=1e-2)
+                sample_long = ds[2]  # recLONG0000002 (300 s >= 120 s)
+                real_cfg = StretchDatasetConfig(
+                    control_arm=arm,
+                    audio_arm="real_audio",
+                    clips_per_stretch=4,
+                    frames_per_clip=4,
+                    height=32,
+                    width=32,
+                    seed=99,
+                )
+                ds_real = BabyViewStretchDataset(
+                    manifest_path=fx["manifest"],
+                    video_dir=fx["video_dir"],
+                    imu_cache_dir=fx["imu_dir"],
+                    flow_cache_dir=fx["flow_dir"],
+                    audio_cache_dir=audio_dir,
+                    split="train",
+                    prefix_tier="25%",
+                    config=real_cfg,
+                    video_decoder=_fake_decoder,
+                )
+                ds_real.set_epoch(3)
+                assert not np.allclose(sample_long["audio"][:, 0, :], ds_real[2]["audio"][:, 0, :])
