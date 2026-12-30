@@ -861,6 +861,13 @@ def test_stage2_no_dustbin_and_audio_configs_and_auto_resume_collision_guard(tmp
     assert s2_nodust.loss.norton_use_dustbin is False
     assert s2_nodust.train.out_dir != load_experiment_config(REPO / "configs" / "stage2_joint.yaml").train.out_dir
 
+    s2_inv = load_experiment_config(REPO / "configs" / "stage2_joint_inverse_game3.yaml")
+    assert s2_inv.train.stage == "developmental_joint"
+    assert s2_inv.model.language_enabled is True
+    assert s2_inv.model.use_inverse_head is True
+    assert s2_inv.loss.inverse_weight > 0.0
+    assert s2_inv.train.out_dir != s2_nodust.train.out_dir
+
     s2_audio = load_experiment_config(REPO / "configs" / "stage2_joint_audio.yaml")
     assert s2_audio.model.audio_enabled is True
     assert s2_audio.data.audio_arm == "real_audio"

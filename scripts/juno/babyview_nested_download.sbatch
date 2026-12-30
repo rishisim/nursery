@@ -27,11 +27,21 @@ if [[ -z "${REPO_DIR:-}" ]]; then
 fi
 SECRETS_DIR="${SECRETS_DIR:-/home/${USER}/.secrets}"
 PY="${PY:-/work/${USER}/embodied_phase3/envs/oscar/bin/python}"
-DL_WORKERS="${DL_WORKERS:-8}"
+DL_WORKERS="${DL_WORKERS:-4}"
+PREFIX_TIER="${PREFIX_TIER:-}"
+SKIP_REDIVIS="${SKIP_REDIVIS:-0}"
 
 MANIFEST="$STAGING_ROOT/manifests/babyview_nested_prefix_manifest.private.json"
 
-echo "[BabyView Nested Download] Starting 10% -> 25% -> 50% -> 100% queue (workers=$DL_WORKERS)..."
+EXTRA_ARGS=()
+if [[ -n "${PREFIX_TIER}" ]]; then
+    EXTRA_ARGS+=(--prefix-tier "${PREFIX_TIER}")
+fi
+if [[ "${SKIP_REDIVIS}" == "1" ]]; then
+    EXTRA_ARGS+=(--skip-redivis)
+fi
+
+echo "[BabyView Nested Download] Starting download queue (tier=${PREFIX_TIER:-all}, workers=$DL_WORKERS, skip_redivis=$SKIP_REDIVIS)..."
 PYTHONPATH="$REPO_DIR" "$PY" -m nursery.data.babyview_download \
     --manifest "$MANIFEST" \
     --staging-root "$STAGING_ROOT" \
@@ -39,6 +49,8 @@ PYTHONPATH="$REPO_DIR" "$PY" -m nursery.data.babyview_download \
     --databrary-token-file "$SECRETS_DIR/databrary_token" \
     --databrary-refresh-token-file "$SECRETS_DIR/databrary_refresh_token" \
     --compact-transcode \
-    --workers "$DL_WORKERS"
+    --workers "$DL_WORKERS" \
+    "${EXTRA_ARGS[@]}" \
+    "$@"
 
 echo "[BabyView Nested Download] DONE."

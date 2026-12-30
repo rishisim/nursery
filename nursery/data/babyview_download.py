@@ -672,6 +672,13 @@ def main(argv: list[str] | None = None) -> int:
                 access_token_file=args.databrary_token_file,
                 refresh_token_file=args.databrary_refresh_token_file,
             )
+            # Proactively refresh on main thread before spawning workers if JWT is expired or <5 min from expiry.
+            jwt_info = inspect_jwt_expiry_seconds(token_box.get())
+            if db_refresh and (
+                jwt_info.get("expired") is True
+                or (isinstance(jwt_info.get("remaining_sec"), int | float) and float(jwt_info["remaining_sec"]) < 300.0)
+            ):
+                token_box.refresh_if_stale(token_box.get())
             tr = manifest.get("transcript_asset")
             if tr and tr.get("source_link"):
                 _download_databrary_with_retry(

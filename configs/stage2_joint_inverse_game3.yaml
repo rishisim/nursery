@@ -1,0 +1,14 @@
+# Stage 2 Carry-Forward of Step 1 Winner (Pilot Check 2: + Game ③ Inverse Action Prediction)
+# Kept as a dedicated Stage 2 real_imu config alongside the symmetric 5-arm stage2_joint.yaml
+# matrix so placebo_noise and time_shift are never artificially penalized by predicting noise.
+
+base: stage2_joint.yaml
+
+model:
+  use_inverse_head: true
+
+loss:
+  inverse_weight: 0.1
+
+train:
+  out_dir: "outputs/runs/regime_a_stage2_inverse_game3"
