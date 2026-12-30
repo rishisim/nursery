@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -15,7 +15,14 @@ from nursery.eval.validation import (
     compute_effective_rank,
     evaluate_babyview_validation,
 )
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 

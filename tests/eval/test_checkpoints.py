@@ -19,7 +19,14 @@ from nursery.eval.checkpoints import (
     preprocess_rgb_frames,
     wrap_vision_backbone,
 )
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 
@@ -287,7 +294,10 @@ def test_random_baseline_and_external_vision_backbone_protocol() -> None:
 def test_huggingface_vit_adapter_renorm_prefix_stripping_and_pair_in_context(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
-    from nursery.eval.checkpoints import HuggingFaceViTBackbone, extract_pair_in_context_features
+    from nursery.eval.checkpoints import (
+        HuggingFaceViTBackbone,
+        extract_pair_in_context_features,
+    )
 
     class _DummyHFViT(torch.nn.Module):
         def __init__(self) -> None:

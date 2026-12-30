@@ -215,7 +215,7 @@ def _read_saved_norton_log_scale(ckpt_path: Path, meta: dict[str, Any]) -> float
             if isinstance(norton_sd, dict) and "log_scale" in norton_sd:
                 val = norton_sd["log_scale"]
                 return float(val.detach().cpu().item() if isinstance(val, Tensor) else val)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
     return None
 
@@ -468,7 +468,7 @@ def load_huggingface_vit_backbone(
             mean = (float(raw_mean[0]), float(raw_mean[1]), float(raw_mean[2]))
         if raw_std is not None and len(raw_std) == 3:
             std = (float(raw_std[0]), float(raw_std[1]), float(raw_std[2]))
-    except Exception:
+    except Exception:  # noqa: BLE001, S110
         pass
 
     hf_model = AutoModel.from_pretrained(model_id_or_path, local_files_only=local_files_only)

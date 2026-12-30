@@ -97,7 +97,7 @@ def _git_sha() -> str:
             timeout=5,
         ).strip()
         return out or "unknown"
-    except Exception:
+    except Exception:  # noqa: BLE001
         return "unknown"
 
 
@@ -119,7 +119,7 @@ def run_label(ckpt_path: Path) -> str:
 
 def recording_set_digest(recording_ids: Sequence[str]) -> str:
     """Return a DMSP-safe 16-char SHA-256 digest of sorted unique recording IDs."""
-    payload = "\n".join(sorted(set(str(r) for r in recording_ids))).encode("utf-8")
+    payload = "\n".join(sorted({str(r) for r in recording_ids})).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
@@ -921,8 +921,8 @@ def run_language_evaluation(
                     f"checkpoint language vocab_size ({language.config.vocab_size})."
                 )
 
-            def _record_s2(res: dict[str, Any]) -> None:
-                row = {"run": r_name, "checkpoint_name": ckpt_path.name, **res}
+            def _record_s2(res: dict[str, Any], _run: str = r_name, _ckpt: str = ckpt_path.name) -> None:
+                row = {"run": _run, "checkpoint_name": _ckpt, **res}
                 all_rows.append(row)
                 print(format_summary_line(row), flush=True)
 

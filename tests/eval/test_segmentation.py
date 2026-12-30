@@ -16,7 +16,14 @@ from nursery.eval.segmentation import (
     evaluate_spelke_segmentation,
     load_spelke_bench_dataset,
 )
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 
@@ -186,6 +193,7 @@ def test_evaluate_spelke_segmentation_exact_recovery_and_single_forward_pass(tmp
 def test_safe_central_point_nonconvex_mask_without_cv2(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify non-convex C-ring centroid fallback lands inside the mask even when cv2 is absent."""
     import sys
+
     from nursery.eval.segmentation import safe_central_point_xy
 
     # Build a hollow 32x32 ring: mean (15.5, 15.5) sits in the empty center hole!

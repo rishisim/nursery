@@ -22,7 +22,14 @@ from nursery.eval.point_tracking import (
     sample_feature_grid,
     track_video_from_features,
 )
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 

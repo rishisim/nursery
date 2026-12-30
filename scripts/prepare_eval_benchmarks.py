@@ -161,7 +161,7 @@ def _download_file(url: str, dest: Path) -> None:
                 check=True,
             )
         else:
-            urllib.request.urlretrieve(url, tmp)  # noqa: S310
+            urllib.request.urlretrieve(url, tmp)
         os.chmod(tmp, 0o600)
         os.replace(tmp, dest)
     except BaseException:
@@ -434,8 +434,8 @@ def prepare_nyuv2(root: Path, *, force: bool = False) -> dict[str, Any]:
     ):
         return {"status": "reused", **cached}
 
-    rgb_dir = _mkdir_private(bench_dir / "rgb")
-    depth_dir = _mkdir_private(bench_dir / "depth")
+    _mkdir_private(bench_dir / "rgb")
+    _mkdir_private(bench_dir / "depth")
     splits_tmp = bench_dir / "_splits.mat"
     mat_tmp = bench_dir / "_nyu_depth_v2_labeled.mat"
     try:
@@ -457,7 +457,7 @@ def prepare_nyuv2(root: Path, *, force: bool = False) -> dict[str, Any]:
             images_ds = hf["images"]
             depths_ds = hf["depths"]
             n_total = int(images_ds.shape[0])
-            scenes_ds = hf["scenes"] if "scenes" in hf else None
+            scenes_ds = hf.get("scenes", None)
             scene_refs = np.asarray(scenes_ds).reshape(-1) if scenes_ds is not None else None
 
             for idx in range(n_total):
@@ -553,7 +553,7 @@ def _machine_devbench_tree_valid(bench_dir: Path, expected_manifests: int = 1) -
             return False
         img_rel = items[0].get("image_positive") or items[0].get("image_0")
         return bool(img_rel) and (manifests[0].parent / str(img_rel)).is_file()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False
 
 

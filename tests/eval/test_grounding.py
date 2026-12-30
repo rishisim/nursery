@@ -23,7 +23,14 @@ from nursery.eval.grounding import (
     evaluate_machine_devbench,
     evaluate_zorro,
 )
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 
@@ -360,8 +367,8 @@ def test_zorro_non_alphabetical_task_order_and_ltswap_separate_pair_protocol(
     """Regression tests for Zorro ZORRO_TASKS-vs-sorted cursor alignment and official LT-Swap separate-pair scoring."""
     ckpt, tok_path = _tiny_stage2_ckpt_and_tokenizer(tmp_path)
     loaded_s2, language = load_unplugged_stage2_checkpoint(ckpt, device="cpu")
-    from nursery.data.tokenizer import load_bpe_tokenizer
     import nursery.eval.grounding as grounding_mod
+    from nursery.data.tokenizer import load_bpe_tokenizer
 
     tok = load_bpe_tokenizer(tok_path)
 

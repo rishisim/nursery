@@ -22,7 +22,14 @@ from nursery.eval.depth import (
     load_relative_depth_manifest,
 )
 from nursery.eval.probes import RidgeAccumulator, spearman_rank_correlation
-from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.config import (
+    DataConfig,
+    ExperimentConfig,
+    LossConfig,
+    ModelConfig,
+    OptimConfig,
+    TrainConfig,
+)
 from nursery.training.trainer import Trainer
 
 

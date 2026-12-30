@@ -173,8 +173,8 @@ def build_physics_patch_split(
     for ux, uy in unmask_points_512:
         cx = min(max(float(ux) / 512.0, 0.0), 1.0) * grid_w
         cy = min(max(float(uy) / 512.0, 0.0), 1.0) * grid_h
-        c0 = int(math.floor(cx - 0.5 * side_w))
-        r0 = int(math.floor(cy - 0.5 * side_h))
+        c0 = math.floor(cx - 0.5 * side_w)
+        r0 = math.floor(cy - 0.5 * side_h)
         for dr in range(side_h):
             r = min(max(r0 + dr, 0), grid_h - 1)
             for dc in range(side_w):

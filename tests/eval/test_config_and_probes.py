@@ -182,7 +182,7 @@ def test_eval_suite_strict_one_way_imports_and_zero_forbidden_deps() -> None:
         "__init__": 3,
     }
     eval_dir = REPO_ROOT / "nursery" / "eval"
-    targets = list(sorted(eval_dir.glob("*.py"))) + [
+    targets = sorted(eval_dir.glob("*.py")) + [
         REPO_ROOT / "scripts" / "eval_vision.py",
         REPO_ROOT / "scripts" / "eval_language.py",
     ]
