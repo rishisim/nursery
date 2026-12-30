@@ -30,6 +30,11 @@ def _write_test_mp4(path: Path, *, with_audio: bool, freq_hz: float = 440.0, dur
         vstream.width = 64
         vstream.height = 64
         vstream.pix_fmt = "yuv420p"
+        astream = None
+        if with_audio:
+            astream = container.add_stream("aac", rate=AUDIO_SAMPLE_RATE)
+            astream.layout = "mono"
+
         n_vframes = round(duration_sec * 15)
         for idx in range(n_vframes):
             frame = av.VideoFrame.from_ndarray(np.full((64, 64, 3), (idx * 17) % 255, dtype=np.uint8), format="rgb24")
@@ -38,9 +43,7 @@ def _write_test_mp4(path: Path, *, with_audio: bool, freq_hz: float = 440.0, dur
         for pkt in vstream.encode():
             container.mux(pkt)
 
-        if with_audio:
-            astream = container.add_stream("aac", rate=AUDIO_SAMPLE_RATE)
-            astream.layout = "mono"
+        if astream is not None:
             total_samples = round(duration_sec * AUDIO_SAMPLE_RATE)
             t = np.arange(total_samples, dtype=np.float32) / float(AUDIO_SAMPLE_RATE)
             sine = (0.5 * np.sin(2.0 * np.pi * freq_hz * t)).astype(np.float32)
