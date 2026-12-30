@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from torch import Tensor
 
 from nursery.eval.checkpoints import LoadedCheckpoint
+from nursery.losses.causal_norton import CausalNortonLoss
 from nursery.losses.sadl import SADLLoss
 from nursery.losses.sigreg import SIGRegLoss
 from nursery.models.vision import build_grid_coords
@@ -148,6 +149,7 @@ def _measure_action_counterfactuals(
     grid_h: int,
     grid_w: int,
     amp_enabled: bool,
+    prev_action_flat: Tensor | None = None,
 ) -> dict[str, float]:
     """Compare Game ① forward MSE under matched, zero, and cross-stretch shuffled actions."""
     learner = loaded.learner
@@ -166,9 +168,16 @@ def _measure_action_counterfactuals(
     fut_w_b = fut_w_1.unsqueeze(0).expand(n_clips, -1)
     ctx_h = h_past.reshape(n_clips, past_k * num_patches, -1)
 
-    # Shift by m_clips when B >= 2 so every clip receives an action from a different stretch.
-    shift = m_clips if bsz >= 2 else (1 if n_clips >= 2 else 0)
-    action_shuffled = torch.roll(action_flat, shifts=shift, dims=0) if shift > 0 else -action_flat
+    # Shift by m_clips when B >= 2 so every clip receives an action from a different stretch;
+    # on a B == 1 tail batch, prefer cached actions from the preceding stretch when available.
+    if bsz >= 2:
+        action_shuffled = torch.roll(action_flat, shifts=m_clips, dims=0)
+    elif prev_action_flat is not None and prev_action_flat.shape == action_flat.shape:
+        action_shuffled = prev_action_flat
+    elif n_clips >= 2:
+        action_shuffled = torch.roll(action_flat, shifts=1, dims=0)
+    else:
+        action_shuffled = -action_flat
     action_zero = torch.zeros_like(action_flat)
 
     def _run_mse(act: Tensor) -> float:
@@ -299,10 +308,26 @@ def evaluate_babyview_validation(
         demand_alpha=lc.sadl_demand_alpha,
     ).to(device)
 
+    norton: CausalNortonLoss | None = None
+    if loaded.config.train.stage == "developmental_joint" and learner.language is not None:
+        norton = CausalNortonLoss(
+            align_fraction=lc.norton_align_fraction,
+            max_lookback_sec=lc.norton_max_lookback_sec,
+            lse_temp=lc.norton_lse_temp,
+            sinkhorn_eps=lc.norton_sinkhorn_eps,
+            sinkhorn_iters=lc.norton_sinkhorn_iters,
+            use_dustbin=lc.norton_use_dustbin,
+        ).to(device)
+        if loaded.norton_log_scale is not None:
+            with torch.no_grad():
+                norton.log_scale.fill_(float(loaded.norton_log_scale))
+        norton.eval()
+
     weighted_sums: dict[str, float] = {}
     weight_totals: dict[str, float] = {}
     total_lm_nll = 0.0
     total_lm_tokens = 0
+    total_norton_utts = 0
     h_samples: list[Tensor] = []
     z_samples: list[Tensor] = []
     collected_patches = 0
@@ -310,6 +335,7 @@ def evaluate_babyview_validation(
     total_clips = 0
     n_batches = 0
     observed_batch_size: int | None = None
+    prev_action_flat: Tensor | None = None
 
     def _add_weighted(key: str, val: float, weight: float) -> None:
         if math.isfinite(val) and weight > 0.0:
@@ -342,12 +368,13 @@ def evaluate_babyview_validation(
 
         loss_g1 = float(out["loss_game1"].float().item())
         loss_g2 = float(out["loss_game2"].float().item())
-        loss_sig = sigreg(out["z_dense"], generator=sig_gen)
+        sigreg_scale = float(max(1.0, loaded.config.train.target_stretches_per_step / float(max(1, bsz))))
+        loss_sig = sigreg(out["z_dense"], generator=sig_gen, batch_scale=sigreg_scale)
         sadl_out = sadl(
             out["h_dense"],
             out["z_dense"],
             output_loss=loss_sig,
-            collapse_ref=sigreg.collapse_reference(out["z_dense"]),
+            collapse_ref=sigreg.collapse_reference(out["z_dense"], batch_scale=sigreg_scale),
             generator=sadl_gen,
         )
 
@@ -371,6 +398,33 @@ def evaluate_babyview_validation(
             if n_lm_tok > 0 and math.isfinite(lm_val):
                 total_lm_nll += lm_val * float(n_lm_tok)
                 total_lm_tokens += n_lm_tok
+        if (
+            norton is not None
+            and "token_align" in out
+            and all(k in batch for k in ("utt_tokens", "utt_valid", "clip_end_sec", "utt_onset_sec"))
+        ):
+            norton_out = norton(
+                clip_embed=out["clip_embed_stretch"],
+                token_align=out["token_align"],
+                utt_tokens=batch["utt_tokens"],
+                clip_end_sec=batch["clip_end_sec"],
+                utt_onset_sec=batch["utt_onset_sec"],
+                utt_valid=batch["utt_valid"],
+                utt_freq_bucket=batch.get("utt_freq_bucket"),
+            )
+            n_valid_u = int(norton_out["n_valid_utts"].item())
+            if n_valid_u > 0:
+                utt_w = float(n_valid_u)
+                total_norton_utts += n_valid_u
+                _add_weighted("loss_norton", float(norton_out["loss"].float().item()), utt_w)
+                _add_weighted("norton_align_mass", float(norton_out["mean_align_mass"].float().item()), utt_w)
+                for b_key, out_key in (
+                    ("pilot3_reject_overall", "dustbin_reject_rate_overall"),
+                    ("pilot3_reject_frequent", "dustbin_reject_rate_frequent"),
+                    ("pilot3_reject_medium", "dustbin_reject_rate_medium"),
+                    ("pilot3_reject_rare", "dustbin_reject_rate_rare"),
+                ):
+                    _add_weighted(b_key, float(norton_out[out_key].float().item()), utt_w)
 
         # Action counterfactual check (reusing h_past and z_target).
         ps = loaded.config.model.patch_size
@@ -388,7 +442,9 @@ def evaluate_babyview_validation(
             grid_h=grid_h,
             grid_w=grid_w,
             amp_enabled=amp_enabled,
+            prev_action_flat=prev_action_flat,
         )
+        prev_action_flat = action_flat.detach()[:m_clips].clone()
         for k in ("action_mse_matched", "action_mse_zero", "action_mse_shuffled"):
             _add_weighted(k, act_metrics[k], clip_w)
 
@@ -448,6 +504,8 @@ def evaluate_babyview_validation(
         means["loss_lm"] = mean_lm
         means["lm_perplexity"] = math.exp(min(mean_lm, 20.0))
         result["n_lm_tokens"] = total_lm_tokens
+    if total_norton_utts > 0:
+        result["n_norton_utts"] = total_norton_utts
 
     for k, v in sorted(means.items()):
         result[k] = round(v, 6)

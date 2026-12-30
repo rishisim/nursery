@@ -3,7 +3,7 @@
 Enforces:
 - Strict unplugged isolation: full learner is dereferenced and garbage-collected
   (plus ``torch.cuda.empty_cache()``) before loading standalone ``vision_only=True``
-  weights for downstream probes.
+  or unplugged Stage 2 ``(vision, language)`` weights for downstream probes.
 - Cross-arm BabyView validation parity: computes the exact common eligible
   recording intersection and logs ``val_n_recordings`` + DMSP-safe SHA-256 digest.
 - DMSP #15815 output hygiene: all output files default to ``0o600`` (dirs ``0o700``)
@@ -30,6 +30,7 @@ from nursery.data.stretch_dataset import (
     configure_worker_threads,
     resolve_tier_cache_paths,
 )
+from nursery.data.tokenizer import load_bpe_tokenizer
 from nursery.eval.checkpoints import (
     EncodingMode,
     LoadedCheckpoint,
@@ -37,15 +38,34 @@ from nursery.eval.checkpoints import (
     discover_checkpoints,
     experiment_config_from_dict,
     load_checkpoint,
+    load_huggingface_vit_backbone,
+    load_unplugged_stage2_checkpoint,
 )
 from nursery.eval.config import EvalConfig
 from nursery.eval.depth import (
     DenseDepthConfig,
     RelativeDepthConfig,
+    StereoDepthConfig,
+    StereoEncodingMode,
     evaluate_dense_depth_probe,
     evaluate_relative_depth_probe,
+    evaluate_stereo_depth,
     load_dense_depth_manifest,
     load_relative_depth_manifest,
+    load_stereo_depth_dataset,
+)
+from nursery.eval.grounding import (
+    LTSwapConfig,
+    MachineDevBenchConfig,
+    ZorroConfig,
+    evaluate_ltswap,
+    evaluate_machine_devbench,
+    evaluate_zorro,
+)
+from nursery.eval.physics import (
+    IntuitivePhysicsConfig,
+    evaluate_intuitive_physics,
+    load_intuitive_physics_dataset,
 )
 from nursery.eval.point_tracking import (
     PointTrackingConfig,
@@ -54,6 +74,11 @@ from nursery.eval.point_tracking import (
     load_tapvid_dataset,
 )
 from nursery.eval.probes import atomic_write_csv, atomic_write_jsonl, atomic_write_text
+from nursery.eval.segmentation import (
+    SpelkeBenchConfig,
+    evaluate_spelke_segmentation,
+    load_spelke_bench_dataset,
+)
 from nursery.eval.validation import ValidationConfig, evaluate_babyview_validation
 from nursery.training.config import ExperimentConfig, load_experiment_config
 
@@ -155,6 +180,21 @@ def _resolve_babyview_paths(eval_cfg: EvalConfig, ckpt_cfg: ExperimentConfig) ->
     }
 
 
+def _resolve_stage2_tokenizer_path(eval_cfg: EvalConfig, ckpt_cfg: ExperimentConfig) -> Path:
+    candidates = [
+        _opt_path(eval_cfg.grounding.tokenizer_json),
+        _resolve_babyview_paths(eval_cfg, ckpt_cfg)["tokenizer_json"],
+        _opt_path(ckpt_cfg.data.tokenizer_json),
+    ]
+    for cand in candidates:
+        if cand is not None and cand.is_file():
+            return cand
+    raise ValueError(
+        "Stage 2 language evaluation requires an existing BPE tokenizer JSON "
+        "(pass --tokenizer-json, grounding.tokenizer_json, or --babyview-staging-root)."
+    )
+
+
 def resolve_common_val_recording_ids(
     *,
     manifest_path: Path,
@@ -254,8 +294,9 @@ def format_summary_line(row: dict[str, Any]) -> str:
         f"step={row['step']} views={row.get('frame_views_seen')}"
     )
     if bench == "babyview_validation":
+        extra = f" norton={row['loss_norton']}" if "loss_norton" in row else ""
         return (
-            f"{header} | g1={row.get('loss_game1')} g2={row.get('loss_game2')} "
+            f"{header} | g1={row.get('loss_game1')} g2={row.get('loss_game2')}{extra} "
             f"act_gain={row.get('action_gain_vs_shuffled')} swap_cos={row.get('target_swap_cos')} "
             f"eff_rank={row.get('h_effective_rank')} n_rec={row.get('val_n_recordings')}"
         )
@@ -264,7 +305,7 @@ def format_summary_line(row: dict[str, Any]) -> str:
             f"{header} mode={row.get('encoding_mode')}/{row.get('query_mode')} | "
             f"avg_delta={row.get('average_pts_within_thresh')} "
             f"[{row.get('average_pts_within_thresh_ci95_lo')},{row.get('average_pts_within_thresh_ci95_hi')}] "
-            f"gain={row.get('delta_over_zero_motion')} l2_256={row.get('mean_l2_px_256')}"
+            f"AJ={row.get('average_jaccard')} gain={row.get('delta_over_zero_motion')}"
         )
     if bench == "dense_depth":
         return (
@@ -277,7 +318,50 @@ def format_summary_line(row: dict[str, Any]) -> str:
             f"[{row.get('rel_depth_acc_ci95_lo')},{row.get('rel_depth_acc_ci95_hi')}] "
             f"(macro={row.get('rel_depth_acc_macro')}, chance=0.5)"
         )
+    if bench == "stereo_depth":
+        return (
+            f"{header} mode={row.get('encoding_mode')} | stereo_acc={row.get('stereo_depth_acc')} "
+            f"[{row.get('stereo_depth_acc_ci95_lo')},{row.get('stereo_depth_acc_ci95_hi')}] "
+            f"ratio={row.get('stereo_ratio_mean')} (chance=0.5)"
+        )
+    if bench == "spelke_segmentation":
+        return (
+            f"{header} | best_tau={row.get('best_tau')} best_miou={row.get('best_miou')} "
+            f"best_ar={row.get('best_ar')} miou@{row.get('primary_tau')}={row.get('miou')}"
+        )
+    if bench == "intuitive_physics":
+        return (
+            f"{header} | primary={row.get('primary_acc')} "
+            f"[{row.get('primary_acc_ci95_lo')},{row.get('primary_acc_ci95_hi')}] "
+            f"secondary={row.get('secondary_acc')} overall={row.get('overall_acc')} (chance=0.5)"
+        )
+    if bench == "machine_devbench":
+        return (
+            f"{header} | overall={row.get('overall_acc')} "
+            f"[{row.get('overall_acc_ci95_lo')},{row.get('overall_acc_ci95_hi')}] "
+            f"lex={row.get('lexical_acc')} gram={row.get('grammatical_acc')}"
+        )
+    if bench == "zorro":
+        return (
+            f"{header} | zorro_acc={row.get('zorro_acc')} "
+            f"[{row.get('zorro_acc_ci95_lo')},{row.get('zorro_acc_ci95_hi')}] "
+            f"n_tasks={row.get('n_tasks')} (chance=0.5)"
+        )
+    if bench == "ltswap":
+        return (
+            f"{header} | ltswap_macro={row.get('ltswap_macro_acc')} "
+            f"word={row.get('wordswap_acc')} agr={row.get('agrswap_acc')} "
+            f"infl={row.get('inflswap_acc')} vp={row.get('vp_swap_acc')}"
+        )
     return f"{header} | {row}"
+
+
+def _resolve_tracking_encoding_modes(setting: str) -> list[EncodingMode]:
+    if setting == "both":
+        return ["multi_frame", "single_frame"]
+    if setting == "all":
+        return ["multi_frame", "pair_in_context", "single_frame"]
+    return [setting]  # type: ignore[list-item]
 
 
 def _evaluate_unplugged_probes(
@@ -289,13 +373,15 @@ def _evaluate_unplugged_probes(
     tapvid_videos: Any,
     dense_depth_data: Any,
     rel_depth_data: Any,
+    stereo_depth_pairs: Any,
+    spelke_samples: Any,
 ) -> list[dict[str, Any]]:
     if loaded.learner is not None:
         raise RuntimeError(
             "Unplugged vision probes require vision_only loading (learner must be None to prevent VRAM/sensor bleed)."
         )
     rows: list[dict[str, Any]] = []
-    rt, pt, dp = eval_cfg.runtime, eval_cfg.point_tracking, eval_cfg.depth
+    rt, pt, dp, seg = eval_cfg.runtime, eval_cfg.point_tracking, eval_cfg.depth, eval_cfg.segmentation
 
     def _record(res: dict[str, Any]) -> None:
         row = {"run": run_name, "checkpoint_name": checkpoint_name, **res}
@@ -303,9 +389,7 @@ def _evaluate_unplugged_probes(
         print(format_summary_line(row), flush=True)
 
     if tapvid_videos is not None:
-        enc_modes: list[EncodingMode] = (
-            ["multi_frame", "single_frame"] if pt.encoding_mode == "both" else [pt.encoding_mode]
-        )
+        enc_modes = _resolve_tracking_encoding_modes(pt.encoding_mode)
         q_modes: list[QueryMode] = ["first", "adjacent"] if pt.query_mode == "both" else [pt.query_mode]
         for enc_mode in enc_modes:
             for q_mode in q_modes:
@@ -314,11 +398,23 @@ def _evaluate_unplugged_probes(
                         loaded,
                         tapvid_videos,
                         config=PointTrackingConfig(
-                            height=pt.height, width=pt.width, encoding_mode=enc_mode, clip_len=pt.clip_len,
-                            feature_space=rt.feature_space, query_mode=q_mode, readout=pt.readout,
-                            local_radius=pt.local_radius, temperature=pt.temperature, frame_stride=pt.frame_stride,
-                            batch_size=pt.batch_size, bootstrap_resamples=pt.bootstrap_resamples,
-                            seed=rt.seed, use_bf16=eval_cfg.use_bf16,
+                            height=pt.height,
+                            width=pt.width,
+                            encoding_mode=enc_mode,
+                            clip_len=pt.clip_len,
+                            feature_space=rt.feature_space,
+                            feature_layer=rt.feature_layer,
+                            feature_norm=pt.feature_norm,
+                            query_mode=q_mode,
+                            readout=pt.readout,
+                            local_radius=pt.local_radius,
+                            temperature=pt.temperature,
+                            occ_thresh=pt.occ_thresh,
+                            frame_stride=pt.frame_stride,
+                            batch_size=pt.batch_size,
+                            bootstrap_resamples=pt.bootstrap_resamples,
+                            seed=rt.seed,
+                            use_bf16=eval_cfg.use_bf16,
                         ),
                     )
                 )
@@ -329,11 +425,22 @@ def _evaluate_unplugged_probes(
                 loaded,
                 *dense_depth_data,
                 config=DenseDepthConfig(
-                    height=dp.height, width=dp.width, feature_space=rt.feature_space, concat_global=dp.concat_global,
-                    min_depth=dp.min_depth, max_depth=dp.max_depth, ridge_lambdas=dp.ridge_lambdas,
-                    val_fraction=dp.val_fraction, pairwise_samples_per_image=dp.pairwise_samples_per_image,
-                    pairwise_min_ratio=dp.pairwise_min_ratio, batch_size=dp.batch_size,
-                    bootstrap_resamples=dp.bootstrap_resamples, seed=rt.seed, use_bf16=eval_cfg.use_bf16,
+                    height=dp.height,
+                    width=dp.width,
+                    feature_space=rt.feature_space,
+                    feature_layer=rt.feature_layer,
+                    feature_norm=dp.feature_norm,
+                    concat_global=dp.concat_global,
+                    min_depth=dp.min_depth,
+                    max_depth=dp.max_depth,
+                    ridge_lambdas=dp.ridge_lambdas,
+                    val_fraction=dp.val_fraction,
+                    pairwise_samples_per_image=dp.pairwise_samples_per_image,
+                    pairwise_min_ratio=dp.pairwise_min_ratio,
+                    batch_size=dp.batch_size,
+                    bootstrap_resamples=dp.bootstrap_resamples,
+                    seed=rt.seed,
+                    use_bf16=eval_cfg.use_bf16,
                 ),
             )
         )
@@ -344,9 +451,67 @@ def _evaluate_unplugged_probes(
                 loaded,
                 *rel_depth_data,
                 config=RelativeDepthConfig(
-                    height=dp.height, width=dp.width, feature_space=rt.feature_space,
-                    ridge_lambdas=dp.ridge_lambdas, val_fraction=dp.val_fraction, batch_size=dp.batch_size,
-                    bootstrap_resamples=dp.bootstrap_resamples, seed=rt.seed, use_bf16=eval_cfg.use_bf16,
+                    height=dp.height,
+                    width=dp.width,
+                    feature_space=rt.feature_space,
+                    feature_layer=rt.feature_layer,
+                    feature_norm=dp.feature_norm,
+                    ridge_lambdas=dp.ridge_lambdas,
+                    val_fraction=dp.val_fraction,
+                    batch_size=dp.batch_size,
+                    bootstrap_resamples=dp.bootstrap_resamples,
+                    seed=rt.seed,
+                    use_bf16=eval_cfg.use_bf16,
+                ),
+            )
+        )
+
+    if stereo_depth_pairs is not None:
+        st_modes: list[StereoEncodingMode] = (
+            ["pair_in_context", "single_frame"]
+            if dp.stereo_encoding_mode == "both"
+            else [dp.stereo_encoding_mode]
+        )
+        for st_mode in st_modes:
+            _record(
+                evaluate_stereo_depth(
+                    loaded,
+                    stereo_depth_pairs,
+                    config=StereoDepthConfig(
+                        height=dp.stereo_height,
+                        width=dp.stereo_width,
+                        encoding_mode=st_mode,
+                        feature_space=rt.feature_space,
+                        feature_layer=rt.feature_layer,
+                        feature_norm=dp.stereo_feature_norm,
+                        zoom_iters=dp.stereo_zoom_iters,
+                        batch_size=dp.batch_size,
+                        max_pairs=dp.stereo_max_pairs,
+                        bootstrap_resamples=dp.bootstrap_resamples,
+                        seed=rt.seed,
+                        use_bf16=eval_cfg.use_bf16,
+                    ),
+                )
+            )
+
+    if spelke_samples is not None:
+        _record(
+            evaluate_spelke_segmentation(
+                loaded,
+                spelke_samples,
+                config=SpelkeBenchConfig(
+                    feat_res=seg.feat_res,
+                    out_res=seg.out_res,
+                    feature_space=rt.feature_space,
+                    feature_layer=rt.feature_layer,
+                    feature_norm=seg.feature_norm,
+                    bipartition_taus=seg.bipartition_taus,
+                    primary_tau=seg.primary_tau,
+                    batch_size=seg.batch_size,
+                    max_images=seg.max_images,
+                    bootstrap_resamples=seg.bootstrap_resamples,
+                    seed=rt.seed,
+                    use_bf16=eval_cfg.use_bf16,
                 ),
             )
         )
@@ -364,6 +529,36 @@ def _discover_unique_checkpoints(targets: Sequence[Path], *, all_checkpoints: bo
                 seen.add(resolved)
                 ckpt_paths.append(cand)
     return ckpt_paths
+
+
+def _prepare_common_babyview_val(
+    eval_cfg: EvalConfig,
+    ckpt_metas: Sequence[ExperimentConfig],
+) -> tuple[list[str] | None, Path | None, Path | None]:
+    bv = eval_cfg.babyview
+    common_val_ids: list[str] | None = None
+    ref_imu: Path | None = None
+    ref_flow: Path | None = None
+    if bv.enabled and ckpt_metas:
+        all_resolved = [_resolve_babyview_paths(eval_cfg, cfg) for cfg in ckpt_metas]
+        ref_manifest = next((p["manifest_path"] for p in all_resolved if p["manifest_path"] is not None), None)
+        ref_video = next((p["video_dir"] for p in all_resolved if p["video_dir"] is not None), None)
+        ref_imu = next((p["imu_cache_dir"] for p in all_resolved if p["imu_cache_dir"] is not None), None)
+        ref_flow = next((p["flow_cache_dir"] for p in all_resolved if p["flow_cache_dir"] is not None), None)
+        if bv.enforce_common_recordings:
+            if ref_manifest is None or ref_video is None:
+                raise ValueError("BabyView validation requires both manifest_path and video_dir (or staging_root).")
+            common_val_ids, _ = resolve_common_val_recording_ids(
+                manifest_path=ref_manifest,
+                video_dir=ref_video,
+                imu_cache_dir=ref_imu,
+                flow_cache_dir=ref_flow,
+                split=bv.split,
+                prefix_tier=bv.prefix_tier,
+                stretch_sec=max(cfg.data.stretch_sec for cfg in ckpt_metas),
+                eval_arms=[bv.control_arm or cfg.data.control_arm for cfg in ckpt_metas],
+            )
+    return common_val_ids, ref_imu, ref_flow
 
 
 def _write_eval_outputs(
@@ -405,19 +600,31 @@ def run_vision_evaluation(
 ) -> list[dict[str, Any]]:
     """Execute configured vision & world-model evaluations and write DMSP-safe ``0o600`` outputs."""
     eval_cfg.validate()
-    if not eval_cfg.has_any_benchmark:
+    rt, bv, pt, dp = eval_cfg.runtime, eval_cfg.babyview, eval_cfg.point_tracking, eval_cfg.depth
+    seg, ph = eval_cfg.segmentation, eval_cfg.physics
+    has_vision_bench = (
+        bv.enabled
+        or pt.enabled
+        or dp.dense_enabled
+        or dp.relative_enabled
+        or dp.stereo_enabled
+        or seg.enabled
+        or ph.enabled
+    )
+    if not has_vision_bench:
         raise ValueError(
-            "Select at least one benchmark in config/CLI: babyview, point_tracking, dense_depth, or relative_depth."
+            "Select at least one vision/world benchmark: babyview, point_tracking, "
+            "dense_depth, relative_depth, stereo_depth, segmentation, or physics."
         )
 
-    rt, bv, pt, dp = eval_cfg.runtime, eval_cfg.babyview, eval_cfg.point_tracking, eval_cfg.depth
     ckpt_paths = _discover_unique_checkpoints(checkpoints, all_checkpoints=rt.all_checkpoints)
-    run_unplugged = pt.enabled or dp.dense_enabled or dp.relative_enabled
-    if not ckpt_paths and not rt.include_random_baseline and not extra_backbones:
+    run_unplugged = pt.enabled or dp.dense_enabled or dp.relative_enabled or dp.stereo_enabled or seg.enabled
+    has_ext = bool(extra_backbones or rt.external_hf_backbones)
+    if not ckpt_paths and not rt.include_random_baseline and not has_ext:
         raise ValueError("Provide at least one --checkpoint, --include-random-baseline, or external backbone.")
     if not ckpt_paths and not run_unplugged:
         raise ValueError(
-            "BabyView validation requires at least one --checkpoint "
+            "BabyView validation and Intuitive Physics require at least one --checkpoint "
             "(random/external vision-only baselines only run on unplugged vision benchmarks)."
         )
 
@@ -434,34 +641,27 @@ def run_vision_evaluation(
         if dp.relative_enabled
         else None
     )
+    stereo_depth_pairs = (
+        load_stereo_depth_dataset(Path(dp.stereo_dataset), max_pairs=dp.stereo_max_pairs)
+        if dp.stereo_enabled
+        else None
+    )
+    spelke_samples = (
+        load_spelke_bench_dataset(Path(seg.dataset_path), out_res=seg.out_res, max_images=seg.max_images)
+        if seg.enabled
+        else None
+    )
+    physics_items = (
+        load_intuitive_physics_dataset(Path(ph.dataset_dir), max_items=ph.max_items)
+        if ph.enabled
+        else None
+    )
 
     ckpt_metas = [
         experiment_config_from_dict(json.loads((p / "meta.json").read_text(encoding="utf-8"))["config"])
         for p in ckpt_paths
     ]
-
-    common_val_ids: list[str] | None = None
-    ref_imu: Path | None = None
-    ref_flow: Path | None = None
-    if bv.enabled and ckpt_paths:
-        all_resolved = [_resolve_babyview_paths(eval_cfg, cfg) for cfg in ckpt_metas]
-        ref_manifest = next((p["manifest_path"] for p in all_resolved if p["manifest_path"] is not None), None)
-        ref_video = next((p["video_dir"] for p in all_resolved if p["video_dir"] is not None), None)
-        ref_imu = next((p["imu_cache_dir"] for p in all_resolved if p["imu_cache_dir"] is not None), None)
-        ref_flow = next((p["flow_cache_dir"] for p in all_resolved if p["flow_cache_dir"] is not None), None)
-        if bv.enforce_common_recordings:
-            if ref_manifest is None or ref_video is None:
-                raise ValueError("BabyView validation requires both manifest_path and video_dir (or staging_root).")
-            common_val_ids, _ = resolve_common_val_recording_ids(
-                manifest_path=ref_manifest,
-                video_dir=ref_video,
-                imu_cache_dir=ref_imu,
-                flow_cache_dir=ref_flow,
-                split=bv.split,
-                prefix_tier=bv.prefix_tier,
-                stretch_sec=max(cfg.data.stretch_sec for cfg in ckpt_metas),
-                eval_arms=[bv.control_arm or cfg.data.control_arm for cfg in ckpt_metas],
-            )
+    common_val_ids, ref_imu, ref_flow = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
 
     all_rows: list[dict[str, Any]] = []
     targets_summary: list[dict[str, str]] = []
@@ -471,40 +671,64 @@ def run_vision_evaluation(
         r_name = run_label(ckpt_path)
         targets_summary.append({"kind": "checkpoint", "run": r_name, "checkpoint_name": ckpt_path.name})
 
-        # Phase A: Held-out BabyView validation with full learner, then dereference & free before Phase B.
-        if bv.enabled:
+        # Phase A: Full-learner checks (BabyView validation + sensor-unplugged Game 2 Intuitive Physics),
+        # strictly dereferenced and garbage-collected BEFORE Phase B unplugged vision_only probes.
+        if bv.enabled or ph.enabled:
             loaded_full = load_checkpoint(ckpt_path, device=rt.device, vision_only=False)
             dev_type = loaded_full.device.type
             resolved_device = str(loaded_full.device)
-            val_loader, n_rec, rec_sha = build_babyview_val_loader(
-                eval_cfg,
-                loaded_full.config,
-                allowed_recording_ids=common_val_ids,
-                fallback_imu_dir=ref_imu,
-                fallback_flow_dir=ref_flow,
-            )
-            res = evaluate_babyview_validation(
-                loaded_full,
-                val_loader,
-                config=ValidationConfig(
-                    max_batches=bv.max_batches,
-                    val_batch_size=bv.batch_size,
-                    max_geometry_patches=bv.max_geometry_patches,
-                    seed=rt.seed,
-                    use_bf16=eval_cfg.use_bf16,
-                ),
-            )
-            row = {
-                "run": r_name,
-                "checkpoint_name": ckpt_path.name,
-                "eval_control_arm": bv.control_arm or loaded_full.control_arm,
-                "val_n_recordings": n_rec,
-                "val_recordings_sha256": rec_sha,
-                **res,
-            }
-            all_rows.append(row)
-            print(format_summary_line(row), flush=True)
-            del val_loader, loaded_full
+
+            if bv.enabled:
+                val_loader, n_rec, rec_sha = build_babyview_val_loader(
+                    eval_cfg,
+                    loaded_full.config,
+                    allowed_recording_ids=common_val_ids,
+                    fallback_imu_dir=ref_imu,
+                    fallback_flow_dir=ref_flow,
+                )
+                res_bv = evaluate_babyview_validation(
+                    loaded_full,
+                    val_loader,
+                    config=ValidationConfig(
+                        max_batches=bv.max_batches,
+                        val_batch_size=bv.batch_size,
+                        max_geometry_patches=bv.max_geometry_patches,
+                        seed=rt.seed,
+                        use_bf16=eval_cfg.use_bf16,
+                    ),
+                )
+                row_bv = {
+                    "run": r_name,
+                    "checkpoint_name": ckpt_path.name,
+                    "eval_control_arm": bv.control_arm or loaded_full.control_arm,
+                    "val_n_recordings": n_rec,
+                    "val_recordings_sha256": rec_sha,
+                    **res_bv,
+                }
+                all_rows.append(row_bv)
+                print(format_summary_line(row_bv), flush=True)
+                del val_loader
+
+            if ph.enabled and physics_items is not None:
+                res_ph = evaluate_intuitive_physics(
+                    loaded_full,
+                    physics_items,
+                    config=IntuitivePhysicsConfig(
+                        height=ph.height,
+                        width=ph.width,
+                        seeds=ph.seeds,
+                        pad_to_clip_len=ph.pad_to_clip_len,
+                        max_items=ph.max_items,
+                        bootstrap_resamples=ph.bootstrap_resamples,
+                        seed=rt.seed,
+                        use_bf16=eval_cfg.use_bf16,
+                    ),
+                )
+                row_ph = {"run": r_name, "checkpoint_name": ckpt_path.name, **res_ph}
+                all_rows.append(row_ph)
+                print(format_summary_line(row_ph), flush=True)
+
+            del loaded_full
             _clear_memory(dev_type)
 
         # Phase B: Strictly unplugged vision-only loading (ActionEncoder & WorldPredictor physically absent).
@@ -514,8 +738,15 @@ def run_vision_evaluation(
             resolved_device = str(loaded_vision.device)
             all_rows.extend(
                 _evaluate_unplugged_probes(
-                    loaded_vision, run_name=r_name, checkpoint_name=ckpt_path.name, eval_cfg=eval_cfg,
-                    tapvid_videos=tapvid_videos, dense_depth_data=dense_depth_data, rel_depth_data=rel_depth_data,
+                    loaded_vision,
+                    run_name=r_name,
+                    checkpoint_name=ckpt_path.name,
+                    eval_cfg=eval_cfg,
+                    tapvid_videos=tapvid_videos,
+                    dense_depth_data=dense_depth_data,
+                    rel_depth_data=rel_depth_data,
+                    stereo_depth_pairs=stereo_depth_pairs,
+                    spelke_samples=spelke_samples,
                 )
             )
             del loaded_vision
@@ -533,11 +764,48 @@ def run_vision_evaluation(
         targets_summary.append({"kind": "random_baseline", "run": "random_init", "checkpoint_name": "step_0000000"})
         all_rows.extend(
             _evaluate_unplugged_probes(
-                random_loaded, run_name="random_init", checkpoint_name="step_0000000", eval_cfg=eval_cfg,
-                tapvid_videos=tapvid_videos, dense_depth_data=dense_depth_data, rel_depth_data=rel_depth_data,
+                random_loaded,
+                run_name="random_init",
+                checkpoint_name="step_0000000",
+                eval_cfg=eval_cfg,
+                tapvid_videos=tapvid_videos,
+                dense_depth_data=dense_depth_data,
+                rel_depth_data=rel_depth_data,
+                stereo_depth_pairs=stereo_depth_pairs,
+                spelke_samples=spelke_samples,
             )
         )
         del random_loaded
+        _clear_memory(dev_type)
+
+    for hf_id in rt.external_hf_backbones:
+        if not run_unplugged:
+            continue
+        hf_name = hf_id.rstrip("/").split("/")[-1]
+        hf_loaded = load_huggingface_vit_backbone(
+            hf_id,
+            control_arm=hf_name,
+            device=rt.device,
+            local_files_only=rt.hf_local_files_only,
+        )
+        dev_type = hf_loaded.device.type
+        resolved_device = str(hf_loaded.device)
+        ckpt_tag = f"step_{hf_loaded.step:07d}"
+        targets_summary.append({"kind": "huggingface_backbone", "run": hf_name, "checkpoint_name": ckpt_tag})
+        all_rows.extend(
+            _evaluate_unplugged_probes(
+                hf_loaded,
+                run_name=hf_name,
+                checkpoint_name=ckpt_tag,
+                eval_cfg=eval_cfg,
+                tapvid_videos=tapvid_videos,
+                dense_depth_data=dense_depth_data,
+                rel_depth_data=rel_depth_data,
+                stereo_depth_pairs=stereo_depth_pairs,
+                spelke_samples=spelke_samples,
+            )
+        )
+        del hf_loaded
         _clear_memory(dev_type)
 
     for ext_name, ext_loaded in extra_backbones:
@@ -548,10 +816,168 @@ def run_vision_evaluation(
         targets_summary.append({"kind": "external_backbone", "run": ext_name, "checkpoint_name": ckpt_tag})
         all_rows.extend(
             _evaluate_unplugged_probes(
-                ext_loaded, run_name=ext_name, checkpoint_name=ckpt_tag, eval_cfg=eval_cfg,
-                tapvid_videos=tapvid_videos, dense_depth_data=dense_depth_data, rel_depth_data=rel_depth_data,
+                ext_loaded,
+                run_name=ext_name,
+                checkpoint_name=ckpt_tag,
+                eval_cfg=eval_cfg,
+                tapvid_videos=tapvid_videos,
+                dense_depth_data=dense_depth_data,
+                rel_depth_data=rel_depth_data,
+                stereo_depth_pairs=stereo_depth_pairs,
+                spelke_samples=spelke_samples,
             )
         )
+
+    if write_outputs:
+        _write_eval_outputs(
+            Path(rt.out_dir),
+            eval_cfg=eval_cfg,
+            device=resolved_device,
+            targets_summary=targets_summary,
+            rows=all_rows,
+        )
+
+    return all_rows
+
+
+def run_language_evaluation(
+    eval_cfg: EvalConfig,
+    checkpoints: Sequence[Path],
+    *,
+    write_outputs: bool = True,
+) -> list[dict[str, Any]]:
+    """Execute Stage 2 unplugged cross-modal grounding & grammar safety evaluations."""
+    eval_cfg.validate()
+    rt, bv, gr = eval_cfg.runtime, eval_cfg.babyview, eval_cfg.grounding
+    if not (bv.enabled or gr.enabled):
+        raise ValueError(
+            "Select at least one Stage 2 benchmark: machine_devbench, zorro, ltswap, or babyview."
+        )
+
+    ckpt_paths = _discover_unique_checkpoints(checkpoints, all_checkpoints=rt.all_checkpoints)
+    if not ckpt_paths:
+        raise ValueError("Stage 2 language evaluation requires at least one --checkpoint.")
+
+    ckpt_metas = [
+        experiment_config_from_dict(json.loads((p / "meta.json").read_text(encoding="utf-8"))["config"])
+        for p in ckpt_paths
+    ]
+    common_val_ids, ref_imu, ref_flow = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
+
+    all_rows: list[dict[str, Any]] = []
+    targets_summary: list[dict[str, str]] = []
+    resolved_device = rt.device or ("cuda" if torch.cuda.is_available() else "cpu")
+
+    for ckpt_path in ckpt_paths:
+        r_name = run_label(ckpt_path)
+        targets_summary.append({"kind": "checkpoint", "run": r_name, "checkpoint_name": ckpt_path.name})
+
+        # Phase A: Optional held-out BabyView Stage 2 validation (full learner, then freed).
+        if bv.enabled:
+            loaded_full = load_checkpoint(ckpt_path, device=rt.device, vision_only=False)
+            dev_type = loaded_full.device.type
+            resolved_device = str(loaded_full.device)
+            val_loader, n_rec, rec_sha = build_babyview_val_loader(
+                eval_cfg,
+                loaded_full.config,
+                allowed_recording_ids=common_val_ids,
+                fallback_imu_dir=ref_imu,
+                fallback_flow_dir=ref_flow,
+            )
+            res_bv = evaluate_babyview_validation(
+                loaded_full,
+                val_loader,
+                config=ValidationConfig(
+                    max_batches=bv.max_batches,
+                    val_batch_size=bv.batch_size,
+                    max_geometry_patches=bv.max_geometry_patches,
+                    seed=rt.seed,
+                    use_bf16=eval_cfg.use_bf16,
+                ),
+            )
+            row_bv = {
+                "run": r_name,
+                "checkpoint_name": ckpt_path.name,
+                "eval_control_arm": bv.control_arm or loaded_full.control_arm,
+                "val_n_recordings": n_rec,
+                "val_recordings_sha256": rec_sha,
+                **res_bv,
+            }
+            all_rows.append(row_bv)
+            print(format_summary_line(row_bv), flush=True)
+            del val_loader, loaded_full
+            _clear_memory(dev_type)
+
+        # Phase B: Strictly unplugged (CausalVideoEncoder, CausalLanguageEncoder) with learner=None.
+        if gr.enabled:
+            loaded_s2, language = load_unplugged_stage2_checkpoint(ckpt_path, device=rt.device)
+            dev_type = loaded_s2.device.type
+            resolved_device = str(loaded_s2.device)
+            tok_path = _resolve_stage2_tokenizer_path(eval_cfg, loaded_s2.config)
+            tokenizer = load_bpe_tokenizer(tok_path)
+
+            def _record_s2(res: dict[str, Any]) -> None:
+                row = {"run": r_name, "checkpoint_name": ckpt_path.name, **res}
+                all_rows.append(row)
+                print(format_summary_line(row), flush=True)
+
+            if gr.machine_devbench_enabled:
+                _record_s2(
+                    evaluate_machine_devbench(
+                        loaded_s2,
+                        language,
+                        tokenizer,
+                        Path(gr.machine_devbench_dir),
+                        config=MachineDevBenchConfig(
+                            height=gr.height,
+                            width=gr.width,
+                            styles=gr.styles,
+                            lse_temp=gr.lse_temp,
+                            batch_size=gr.batch_size,
+                            max_trials_per_task=gr.max_trials_per_task,
+                            bootstrap_resamples=gr.bootstrap_resamples,
+                            seed=rt.seed,
+                            use_bf16=eval_cfg.use_bf16,
+                        ),
+                    )
+                )
+
+            if gr.zorro_enabled:
+                _record_s2(
+                    evaluate_zorro(
+                        loaded_s2,
+                        language,
+                        tokenizer,
+                        Path(gr.zorro_dir),
+                        config=ZorroConfig(
+                            batch_size=gr.batch_size,
+                            max_pairs_per_task=gr.max_trials_per_task,
+                            bootstrap_resamples=gr.bootstrap_resamples,
+                            seed=rt.seed,
+                            use_bf16=eval_cfg.use_bf16,
+                        ),
+                    )
+                )
+
+            if gr.ltswap_enabled:
+                _record_s2(
+                    evaluate_ltswap(
+                        loaded_s2,
+                        language,
+                        tokenizer,
+                        Path(gr.ltswap_dir),
+                        config=LTSwapConfig(
+                            batch_size=gr.batch_size,
+                            max_pairs_per_task=gr.max_trials_per_task,
+                            bootstrap_resamples=gr.bootstrap_resamples,
+                            seed=rt.seed,
+                            use_bf16=eval_cfg.use_bf16,
+                        ),
+                    )
+                )
+
+            del loaded_s2, language, tokenizer
+            _clear_memory(dev_type)
 
     if write_outputs:
         _write_eval_outputs(

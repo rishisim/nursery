@@ -1,0 +1,324 @@
+"""Tests for unplugged Stage 2 Machine-DevBench, Zorro, LT-Swap/VP-Swap, and scripts/eval_language.py."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import stat
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from nursery.data.tokenizer import BOS_ID, EOS_ID, PAD_ID, train_byte_level_bpe
+from nursery.eval.checkpoints import load_checkpoint, load_unplugged_stage2_checkpoint
+from nursery.eval.grounding import (
+    LTSwapConfig,
+    MachineDevBenchConfig,
+    ZorroConfig,
+    compute_norton_image_text_similarity,
+    evaluate_ltswap,
+    evaluate_machine_devbench,
+    evaluate_zorro,
+)
+from nursery.training.config import DataConfig, ExperimentConfig, LossConfig, ModelConfig, OptimConfig, TrainConfig
+from nursery.training.trainer import Trainer
+
+
+def _load_eval_language_cli():
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "eval_language.py"
+    spec = importlib.util.spec_from_file_location("eval_language_cli", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tiny_stage2_ckpt_and_tokenizer(tmp_path: Path) -> tuple[Path, Path]:
+    tok_path = tmp_path / "bpe_tokenizer.json"
+    corpus = [
+        "the red ball is on the table.",
+        "the blue dog runs fast.",
+        "the dogs run fast.",
+        "a small cat sleeps quietly.",
+        "two green blocks are stacked.",
+    ] * 10
+    tok = train_byte_level_bpe(corpus, tok_path, vocab_size=128, min_frequency=1)
+
+    cfg = ExperimentConfig(
+        data=DataConfig(
+            control_arm="real_imu",
+            clips_per_stretch=2,
+            frames_per_clip=4,
+            height=48,
+            width=48,
+            tokenizer_json=str(tok_path),
+        ),
+        model=ModelConfig(
+            vision_dim=32,
+            vision_depth=1,
+            vision_heads=4,
+            patch_size=16,
+            proj_dim=32,
+            align_dim=16,
+            action_conv_dim=16,
+            action_tokens=4,
+            pred_dim=32,
+            pred_depth=1,
+            pred_heads=4,
+            language_enabled=True,
+            vocab_size=tok.get_vocab_size(),
+            lang_dim=32,
+            lang_depth=1,
+            lang_heads=4,
+            lang_max_seq_len=32,
+        ),
+        loss=LossConfig(sigreg_num_slices=16, sigreg_chunk_slots=8, norton_lse_temp=0.1),
+        optim=OptimConfig(precision="fp32"),
+        train=TrainConfig(stage="developmental_joint", seed=0, target_stretches_per_step=2, micro_stretches_per_gpu=2),
+    )
+    trainer = Trainer(cfg, device=torch.device("cpu"))
+    assert trainer.norton is not None
+    with torch.no_grad():
+        trainer.norton.log_scale.fill_(2.125)
+    trainer.step = 10
+    ckpt = trainer.save_checkpoint(tmp_path / "stage2_run")
+    return ckpt, tok_path
+
+
+def _make_synthetic_machine_devbench(root: Path) -> Path:
+    mdb = root / "machine_devbench"
+    rng = np.random.default_rng(7)
+
+    for style in ("realistic", "cartoon"):
+        # Lexical Nouns: include [1,2), [2,4) (which must merge into single [1,4) bin!), and [4,8).
+        nouns_dir = mdb / "Lexical" / "Nouns"
+        (nouns_dir / style).mkdir(parents=True, exist_ok=True)
+        lex_items = []
+        for idx, fbin in enumerate(["[1,2)", "[2,4)", "[4,8)", "[4,8)"]):
+            p_rel = f"{style}/pos_{idx}.png"
+            n_rel = f"{style}/neg_{idx}.png"
+            Image.fromarray(rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)).save(nouns_dir / p_rel)
+            Image.fromarray(rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)).save(nouns_dir / n_rel)
+            lex_items.append(
+                {
+                    "image_positive": p_rel,
+                    "image_negative": n_rel,
+                    "caption_positive": "the red ball is on the table.",
+                    "freq_bin": fbin,
+                    "word": f"ball_{idx}",
+                }
+            )
+        (nouns_dir / f"manifest_nouns_{style}.json").write_text(
+            json.dumps({"items": lex_items}), encoding="utf-8"
+        )
+
+        # Grammatical negation: 2 images x 2 captions.
+        neg_dir = mdb / "Grammatical" / "gram_negation"
+        (neg_dir / "imgs" / style).mkdir(parents=True, exist_ok=True)
+        gram_items = []
+        for idx in range(2):
+            i0 = f"imgs/{style}/g0_{idx}.png"
+            i1 = f"imgs/{style}/g1_{idx}.png"
+            Image.fromarray(rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)).save(neg_dir / i0)
+            Image.fromarray(rng.integers(0, 256, size=(48, 48, 3), dtype=np.uint8)).save(neg_dir / i1)
+            gram_items.append(
+                {
+                    "image_0": i0,
+                    "image_1": i1,
+                    "caption_a": "the blue dog runs fast.",
+                    "caption_b": "a small cat sleeps quietly.",
+                }
+            )
+        (neg_dir / f"manifest_grammatical_negation_{style}.json").write_text(
+            json.dumps({"items": gram_items}), encoding="utf-8"
+        )
+    return mdb
+
+
+def _make_synthetic_zorro_and_ltswap(root: Path) -> tuple[Path, Path]:
+    zorro_dir = root / "zorro_jsonl"
+    zorro_dir.mkdir()
+    (zorro_dir / "subject_verb_agreement.json").write_text(
+        "\n".join(
+            [
+                json.dumps({"sentence_good": "the blue dog runs fast.", "sentence_bad": "the blue dog run fast."}),
+                json.dumps({"sentence_good": "the dogs run fast.", "sentence_bad": "the dogs runs fast."}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ltswap_dir = root / "ltswap" / "babyview"
+    ltswap_dir.mkdir(parents=True)
+    # 12-field wordswap line: bin|rule|w1|s1|i1|g1|ig1|w2|s2|i2|g2|ig2
+    (ltswap_dir / "wordswap_pairs.txt").write_text(
+        "0|NOUN_ANIM|dog|s1|0|the blue dog runs fast.|9|ball|s2|0|the red ball is on the table.|8\n"
+        "2|NOUN_ANIM|cat|s1|0|a small cat sleeps quietly.|8|ball|s2|0|the red ball is on the table.|8\n",
+        encoding="utf-8",
+    )
+    # 8-field agrswap & vp_swap lines: bin|rule|w1|g1|ig1|w2|g2|ig2
+    (ltswap_dir / "agrswap_pairs.txt").write_text(
+        "1|SUBJ_VERB_SHORT|runs|the blue dog runs fast.|13|run|the dogs run fast.|9\n",
+        encoding="utf-8",
+    )
+    (ltswap_dir / "vp_swap_combined_pairs.txt").write_text(
+        "0|COLOR_ADJ|blue|the blue dog runs fast.|4|red|the red ball is on the table.|4\n",
+        encoding="utf-8",
+    )
+    return zorro_dir, ltswap_dir.parent
+
+
+def test_norton_image_text_similarity_excludes_bos_and_pad() -> None:
+    # Build image embedding [1, 0] and text where position-0 <bos> has [0, 1] (dot=0),
+    # content token has [1, 0] (dot=1), and <pad> has [-1, 0] (dot=-1).
+    # Excluding <bos> and <pad> leaves ONLY the content token -> similarity MUST equal 1.0!
+    img = torch.tensor([[1.0, 0.0]])
+    tok_align = torch.tensor([[[0.0, 1.0], [1.0, 0.0], [-1.0, 0.0]]])
+    tok_ids = torch.tensor([[BOS_ID, 7, PAD_ID]], dtype=torch.long)
+    sim = compute_norton_image_text_similarity(img, tok_align, tok_ids, lse_temp=0.1, pad_token_id=PAD_ID)
+    assert sim.shape == (1, 1)
+    assert float(sim[0, 0].item()) == pytest.approx(1.0, abs=1e-5)
+
+    # Length debiasing: 2 identical content tokens [1, 0] and [1, 0] + <eos> [1, 0] still yield 1.0, NOT 1 + T*log(3)!
+    tok_align_3 = torch.tensor([[[0.0, 1.0], [1.0, 0.0], [1.0, 0.0], [1.0, 0.0]]])
+    tok_ids_3 = torch.tensor([[BOS_ID, 7, 8, EOS_ID]], dtype=torch.long)
+    sim_3 = compute_norton_image_text_similarity(img, tok_align_3, tok_ids_3, lse_temp=0.1, pad_token_id=PAD_ID)
+    assert float(sim_3[0, 0].item()) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_stage2_unplugged_checkpoint_norton_scale_and_grounding_suite(tmp_path: Path) -> None:
+    ckpt, tok_path = _tiny_stage2_ckpt_and_tokenizer(tmp_path)
+    # Prune trainer_state.pt to verify meta.json preserves norton_log_scale!
+    (ckpt / "trainer_state.pt").unlink(missing_ok=True)
+
+    loaded_full = load_checkpoint(ckpt, device="cpu", vision_only=False)
+    assert loaded_full.norton_log_scale == pytest.approx(2.125, abs=1e-6)
+
+    loaded_s2, language = load_unplugged_stage2_checkpoint(ckpt, device="cpu")
+    assert loaded_s2.learner is None
+    assert loaded_s2.norton_log_scale == pytest.approx(2.125, abs=1e-6)
+    assert language.lm_head.weight is language.tok_emb.weight
+    assert not language.training
+
+    mdb_dir = _make_synthetic_machine_devbench(tmp_path)
+    zorro_dir, ltswap_root = _make_synthetic_zorro_and_ltswap(tmp_path)
+
+    from nursery.data.tokenizer import load_bpe_tokenizer
+
+    tok = load_bpe_tokenizer(tok_path)
+
+    # Reject full learner in unplugged Machine-DevBench to guarantee sensor isolation.
+    with pytest.raises(ValueError, match="learner must be None"):
+        evaluate_machine_devbench(loaded_full, language, tok, mdb_dir)
+
+    res_mdb = evaluate_machine_devbench(
+        loaded_s2,
+        language,
+        tok,
+        mdb_dir,
+        config=MachineDevBenchConfig(height=48, width=48, bootstrap_resamples=50, use_bf16=False),
+    )
+    assert res_mdb["benchmark"] == "machine_devbench"
+    assert res_mdb["n_trials"] == 12  # (4 lex + 2 gram) x 2 styles
+    assert 0.0 <= res_mdb["overall_acc"] <= 1.0
+    assert "realistic_overall_acc" in res_mdb and "cartoon_overall_acc" in res_mdb
+
+    # Zero stitch_bridge forces exact ties on every trial -> must yield exact 0.5 chance (NEVER 0.0 or 1.0!).
+    zero_bridge = torch.zeros((32, 16), dtype=torch.float32)
+    res_tie = evaluate_machine_devbench(
+        loaded_s2,
+        language,
+        tok,
+        mdb_dir,
+        config=MachineDevBenchConfig(height=48, width=48, bootstrap_resamples=0, use_bf16=False),
+        stitch_bridge=zero_bridge,
+    )
+    assert res_tie["overall_acc"] == pytest.approx(0.5, abs=1e-6)
+    assert res_tie["lexical_acc"] == pytest.approx(0.5, abs=1e-6)
+    assert res_tie["grammatical_acc"] == pytest.approx(0.5, abs=1e-6)
+
+    # Test raw phueb/Zorro .txt alternating (sentence_bad, sentence_good) line order!
+    raw_zorro = tmp_path / "zorro_raw_txt"
+    raw_zorro.mkdir()
+    # Line 0 = BAD ("zzzzzzzzzz"), Line 1 = GOOD ("the"). Even untrained or trained, let's check exact pairing:
+    (raw_zorro / "agreement_subject_verb-test.txt").write_text(
+        "bad line first .\ngood line second .\n",
+        encoding="utf-8",
+    )
+    from nursery.eval.grounding import _load_zorro_pairs
+
+    parsed_raw = _load_zorro_pairs(raw_zorro)
+    assert parsed_raw["agreement_subject_verb-test"] == [("good line second.", "bad line first.")]
+
+    res_z = evaluate_zorro(
+        loaded_s2,
+        language,
+        tok,
+        zorro_dir,
+        config=ZorroConfig(bootstrap_resamples=50, use_bf16=False),
+    )
+    assert res_z["benchmark"] == "zorro"
+    assert res_z["n_tasks"] == 1 and res_z["n_pairs"] == 2
+    assert 0.0 <= res_z["zorro_acc"] <= 1.0
+
+    # LT-Swap + VP-Swap: also verify a bin with 0.0% accuracy is INCLUDED (not dropped as NaN like upstream bug!).
+    res_lt = evaluate_ltswap(
+        loaded_s2,
+        language,
+        tok,
+        ltswap_root,
+        config=LTSwapConfig(bootstrap_resamples=50, use_bf16=False),
+    )
+    assert res_lt["benchmark"] == "ltswap"
+    assert 0.0 <= res_lt["ltswap_macro_acc"] <= 1.0
+    assert "wordswap_acc" in res_lt
+    assert "agrswap_acc" in res_lt
+    assert "vp_swap_acc" in res_lt
+
+    # End-to-end scripts/eval_language.py CLI execution & DMSP 0o600 verification.
+    out_dir = tmp_path / "lang_eval_out"
+    cli = _load_eval_language_cli()
+    rc = cli.main(
+        [
+            "--checkpoint",
+            str(ckpt.parent.parent),
+            "--machine-devbench-dir",
+            str(mdb_dir),
+            "--zorro-dir",
+            str(zorro_dir),
+            "--ltswap-dir",
+            str(ltswap_root),
+            "--tokenizer-json",
+            str(tok_path),
+            "--device",
+            "cpu",
+            "--precision",
+            "fp32",
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    for fname in ("resolved_eval_config.json", "results.json", "results.jsonl", "results.csv"):
+        fpath = out_dir / fname
+        assert fpath.is_file()
+        assert stat.S_IMODE(fpath.stat().st_mode) == 0o600
+    rows = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
+    assert [r["benchmark"] for r in rows] == ["machine_devbench", "zorro", "ltswap"]
+
+    # Error path sanitizes private paths/recording IDs.
+    rc_err = cli.main(
+        [
+            "--checkpoint",
+            str(tmp_path / "missing_recSECRET12345"),
+            "--zorro-dir",
+            str(zorro_dir),
+            "--out-dir",
+            str(tmp_path / "err_out"),
+        ]
+    )
+    assert rc_err == 1

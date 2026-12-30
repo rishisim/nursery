@@ -90,7 +90,10 @@ def _ddp_suite_worker(
     os.environ["RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
     os.environ["LOCAL_RANK"] = str(rank)
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    ifnames = {name for _, name in socket.if_nameindex()}
+    loopback = "lo" if "lo" in ifnames else ("lo0" if "lo0" in ifnames else "")
+    if loopback:
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", loopback)
     dist.init_process_group(
         backend="gloo",
         rank=rank,

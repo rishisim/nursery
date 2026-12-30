@@ -282,3 +282,64 @@ def test_random_baseline_and_external_vision_backbone_protocol() -> None:
     with pytest.raises(FileNotFoundError) as exc_info:
         discover_checkpoints(Path("/private/secret_recABC99999"))
     assert "secret_recABC99999" not in str(exc_info.value)
+
+
+def test_huggingface_vit_adapter_renorm_prefix_stripping_and_pair_in_context(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from nursery.eval.checkpoints import HuggingFaceViTBackbone, extract_pair_in_context_features
+
+    class _DummyHFViT(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(patch_size=16, num_register_tokens=2)
+            self.seen_pixel_values: list[torch.Tensor] = []
+
+        def forward(
+            self,
+            pixel_values: torch.Tensor,
+            output_hidden_states: bool = False,
+            **_kwargs,
+        ):
+            self.seen_pixel_values.append(pixel_values.detach().clone())
+            b, _c, hh, ww = pixel_values.shape
+            n_patches = (hh // 16) * (ww // 16)
+            # 1 CLS + 2 register tokens = 3 prefix tokens + n_patches spatial tokens.
+            tok_l0 = torch.full((b, 3 + n_patches, 8), 1.0, device=pixel_values.device)
+            tok_final = torch.full((b, 3 + n_patches, 8), 2.0, device=pixel_values.device)
+            tok_final[:, :3] = -999.0  # prefix tokens must be stripped!
+            hs = (tok_l0, tok_l0, tok_final) if output_hidden_states else None
+            return SimpleNamespace(last_hidden_state=tok_final, hidden_states=hs)
+
+    dummy_hf = _DummyHFViT()
+    adapter = HuggingFaceViTBackbone(
+        dummy_hf,
+        patch_size=16,
+        image_mean=(0.5, 0.25, 0.75),
+        image_std=(0.25, 0.5, 0.25),
+    )
+    # Nursery [-1, 1] black image (-1.0) -> rgb01 = 0.0 -> (0.0 - mean) / std = (-2.0, -0.5, -3.0).
+    black_nursery = torch.full((1, 3, 32, 48), -1.0)
+    out = adapter.encode_image_zero_shot(black_nursery)
+    assert out["h"].shape == (1, 6, 8)
+    assert torch.allclose(out["h"], torch.full_like(out["h"], 2.0))
+    pv = dummy_hf.seen_pixel_values[-1]
+    assert pv[0, 0, 0, 0].item() == pytest.approx(-2.0, abs=1e-5)
+    assert pv[0, 1, 0, 0].item() == pytest.approx(-0.5, abs=1e-5)
+    assert pv[0, 2, 0, 0].item() == pytest.approx(-3.0, abs=1e-5)
+
+    # Intermediate layer extraction works on both HuggingFaceViTBackbone and Nursery CausalVideoEncoder.
+    out_l0 = adapter.encode_image_zero_shot(black_nursery, layer=0)
+    assert torch.allclose(out_l0["h"], torch.full_like(out_l0["h"], 1.0))
+
+    cfg = _tiny_config(language_enabled=False)
+    ckpt = Trainer(cfg, device=torch.device("cpu")).save_checkpoint(tmp_path / "pair_ctx")
+    loaded = load_checkpoint(ckpt, device="cpu", vision_only=True)
+    q = torch.randn(3, 3, 32, 48).clamp(-1.0, 1.0)
+    t = torch.randn(3, 3, 32, 48).clamp(-1.0, 1.0)
+    qf, tf = extract_pair_in_context_features(
+        loaded.vision, q, t, feature_layer=0, feature_norm="layernorm", batch_size=2, use_bf16=False
+    )
+    assert qf.shape == (3, 2, 3, 48) and tf.shape == (3, 2, 3, 48)
+    # Parameter-free LayerNorm enforces zero mean across channels at every patch.
+    assert torch.allclose(qf.mean(dim=-1), torch.zeros(3, 2, 3), atol=1e-5)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 
 import pytest
 import torch
@@ -257,3 +258,27 @@ def test_temporal_adj_cos_uses_only_causal_past_frames() -> None:
     h_k2 = torch.cat([base, -base], dim=1)
     _, tm_cos_k2 = _spatial_and_temporal_cosine(h_k2)
     assert tm_cos_k2 is None
+
+
+def test_validation_stage2_norton_metrics_and_bsz1_cross_stretch_actions(tmp_path: Path) -> None:
+    cfg = _tiny_config(language_enabled=True)
+    trainer = Trainer(cfg, device=torch.device("cpu"))
+    assert trainer.norton is not None
+    with torch.no_grad():
+        trainer.norton.log_scale.fill_(1.75)
+    ckpt = trainer.save_checkpoint(tmp_path / "run_s2_norton")
+    (ckpt / "trainer_state.pt").unlink(missing_ok=True)
+
+    loaded = load_checkpoint(ckpt, device="cpu", vision_only=False)
+    assert loaded.norton_log_scale == pytest.approx(1.75, abs=1e-6)
+
+    # Two distinct bsz=1 batches verify cross-batch prev_action_flat and Stage 2 Norton loss reporting.
+    b0, b1 = _synthetic_batches(2, bsz=1)
+    res = evaluate_babyview_validation(
+        loaded,
+        [b0, b1],
+        config=ValidationConfig(max_batches=2, use_bf16=False),
+    )
+    assert "loss_norton" in res and math.isfinite(res["loss_norton"])
+    assert "norton_align_mass" in res and 0.0 <= res["norton_align_mass"] <= 1.0
+    assert "pilot3_reject_overall" in res

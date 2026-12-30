@@ -13,6 +13,7 @@ Supports:
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import re
 from collections.abc import Iterator
@@ -26,6 +27,7 @@ import torch.nn.functional as F
 from safetensors.torch import load_file as load_safetensors
 from torch import Tensor, nn
 
+from nursery.models.language import CausalLanguageEncoder
 from nursery.models.vision import CausalVideoEncoder
 from nursery.models.world_learner import EmbodiedWorldLearner
 from nursery.training.config import (
@@ -39,8 +41,11 @@ from nursery.training.config import (
 
 EncodingMode = Literal["single_frame", "multi_frame"]
 FeatureSpace = Literal["h", "z"]
+FeatureNorm = Literal["none", "layernorm"]
 
 _STEP_DIR_RE = re.compile(r"^step_(\d+)$")
+_IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+_IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 
 
 @runtime_checkable
@@ -82,6 +87,7 @@ class LoadedCheckpoint:
     patch_size_override: int | None = None
     frame_views_seen_override: int | None = None
     has_frame_views_override: bool = False
+    norton_log_scale: float | None = None
 
     @property
     def control_arm(self) -> str:
@@ -197,6 +203,23 @@ def discover_checkpoints(path: Path, *, latest_only: bool = False) -> list[Path]
     return [ordered[-1]] if latest_only else ordered
 
 
+def _read_saved_norton_log_scale(ckpt_path: Path, meta: dict[str, Any]) -> float | None:
+    norton_meta = meta.get("norton")
+    if isinstance(norton_meta, dict) and "log_scale" in norton_meta:
+        return float(norton_meta["log_scale"])
+    state_path = ckpt_path / "trainer_state.pt"
+    if state_path.is_file():
+        try:
+            state = torch.load(state_path, map_location="cpu", weights_only=True)
+            norton_sd = state.get("norton") if isinstance(state, dict) else None
+            if isinstance(norton_sd, dict) and "log_scale" in norton_sd:
+                val = norton_sd["log_scale"]
+                return float(val.detach().cpu().item() if isinstance(val, Tensor) else val)
+        except Exception:
+            return None
+    return None
+
+
 def load_checkpoint(
     ckpt_dir: Path,
     *,
@@ -218,6 +241,7 @@ def load_checkpoint(
     cfg = experiment_config_from_dict(meta["config"])
     world_cfg = cfg.model.to_world_learner_config()
     raw_sd = load_safetensors(str(ckpt_path / "model.safetensors"), device="cpu")
+    norton_log_scale = _read_saved_norton_log_scale(ckpt_path, meta)
 
     if vision_only:
         vision_sd = {k[len("vision.") :]: v for k, v in raw_sd.items() if k.startswith("vision.")}
@@ -235,6 +259,7 @@ def load_checkpoint(
             vision=vision,
             learner=None,
             device=dev,
+            norton_log_scale=norton_log_scale,
         )
 
     learner = EmbodiedWorldLearner(world_cfg)
@@ -254,7 +279,59 @@ def load_checkpoint(
         vision=learner.vision,
         learner=learner,
         device=dev,
+        norton_log_scale=norton_log_scale,
     )
+
+
+def load_unplugged_stage2_checkpoint(
+    ckpt_dir: Path,
+    *,
+    device: torch.device | str | None = None,
+) -> tuple[LoadedCheckpoint, CausalLanguageEncoder]:
+    """Load ONLY ``vision.*`` and ``language.*`` weights (predictor & action encoder absent)."""
+    ckpt_path = Path(ckpt_dir)
+    if not is_eval_checkpoint_dir(ckpt_path):
+        raise FileNotFoundError("Expected checkpoint directory with model.safetensors and meta.json")
+
+    dev = _resolve_device(device)
+    meta = json.loads((ckpt_path / "meta.json").read_text(encoding="utf-8"))
+    step = int(meta["step"])
+    cfg = experiment_config_from_dict(meta["config"])
+    world_cfg = cfg.model.to_world_learner_config()
+    if world_cfg.language is None:
+        raise ValueError("Stage 2 language evaluation requires a checkpoint with model.language_enabled=True")
+
+    raw_sd = load_safetensors(str(ckpt_path / "model.safetensors"), device="cpu")
+    vision_sd = {k[len("vision.") :]: v for k, v in raw_sd.items() if k.startswith("vision.")}
+    lang_sd = {k[len("language.") :]: v for k, v in raw_sd.items() if k.startswith("language.")}
+    if not vision_sd or not lang_sd:
+        raise KeyError("Expected both 'vision.*' and 'language.*' weights in Stage 2 checkpoint")
+
+    vision = CausalVideoEncoder(world_cfg.vision)
+    vision.load_state_dict(vision_sd, strict=True)
+    vision.to(dev).eval()
+    for param in vision.parameters():
+        param.requires_grad_(False)
+
+    if "tok_emb.weight" in lang_sd:
+        lang_sd["lm_head.weight"] = lang_sd["tok_emb.weight"]
+    language = CausalLanguageEncoder(world_cfg.language)
+    language.load_state_dict(lang_sd, strict=True)
+    language.lm_head.weight = language.tok_emb.weight
+    language.to(dev).eval()
+    for param in language.parameters():
+        param.requires_grad_(False)
+
+    loaded = LoadedCheckpoint(
+        checkpoint_dir=ckpt_path,
+        step=step,
+        config=cfg,
+        vision=vision,
+        learner=None,
+        device=dev,
+        norton_log_scale=_read_saved_norton_log_scale(ckpt_path, meta),
+    )
+    return loaded, language
 
 
 def build_random_vision_baseline(
@@ -283,6 +360,130 @@ def build_random_vision_baseline(
         control_arm_override="random_init",
         prefix_tier_override="none",
         seed_override=int(seed),
+    )
+
+
+class HuggingFaceViTBackbone(nn.Module):
+    """Adapter wrapping a frozen HuggingFace ViT / DINOv2 / DINOv3 model as a ``VisionBackbone``.
+
+    Converts Nursery's ``[-1, 1]`` evaluation images back to ``[0, 1]`` and applies
+    the external model's exact ``(rgb01 - image_mean) / image_std`` normalization,
+    strips ``[CLS]`` / register prefix tokens, and supports resolution-agnostic
+    patch extraction across arbitrary multiples of ``patch_size``.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        patch_size: int = 16,
+        image_mean: tuple[float, float, float] = _IMAGENET_MEAN,
+        image_std: tuple[float, float, float] = _IMAGENET_STD,
+    ) -> None:
+        super().__init__()
+        self.model = model
+        self.patch_size = int(patch_size)
+        mean_t = torch.tensor(image_mean, dtype=torch.float32).reshape(1, 3, 1, 1)
+        std_t = torch.tensor(image_std, dtype=torch.float32).reshape(1, 3, 1, 1)
+        self.register_buffer("_mean", mean_t, persistent=False)
+        self.register_buffer("_std", std_t, persistent=False)
+        sig = inspect.signature(self.model.forward)
+        self._accepts_interp_pos = "interpolate_pos_encoding" in sig.parameters
+        self._accepts_hidden_states = "output_hidden_states" in sig.parameters
+
+    def _renormalize(self, images: Tensor) -> Tensor:
+        rgb01 = ((images.float() + 1.0) * 0.5).clamp(0.0, 1.0)
+        mean = self._mean.to(device=images.device, dtype=torch.float32)
+        std = self._std.to(device=images.device, dtype=torch.float32)
+        return ((rgb01 - mean) / std).to(dtype=images.dtype)
+
+    def encode_image_zero_shot(self, images: Tensor, *, layer: int = -1) -> dict[str, Tensor]:
+        if images.ndim != 4:
+            raise ValueError(f"Expected 4D images (B, 3, H, W), got {tuple(images.shape)}")
+        _, _, height, width = images.shape
+        if height % self.patch_size != 0 or width % self.patch_size != 0:
+            raise ValueError(f"Image size ({height}x{width}) must be divisible by patch_size={self.patch_size}")
+        gh, gw = height // self.patch_size, width // self.patch_size
+        expected_patches = gh * gw
+
+        pv = self._renormalize(images)
+        kwargs: dict[str, Any] = {}
+        if self._accepts_interp_pos:
+            kwargs["interpolate_pos_encoding"] = True
+        if layer >= 0:
+            if not self._accepts_hidden_states:
+                raise ValueError(f"{type(self.model).__name__} does not support intermediate layer={layer}")
+            kwargs["output_hidden_states"] = True
+
+        out = self.model(pixel_values=pv, **kwargs)
+        if layer >= 0:
+            hidden_states = getattr(out, "hidden_states", None)
+            if hidden_states is None or layer + 1 >= len(hidden_states):
+                raise ValueError(f"layer={layer} out of range for {type(self.model).__name__}")
+            toks = hidden_states[layer + 1]
+        else:
+            toks = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
+
+        n_prefix = int(toks.shape[1]) - expected_patches
+        if n_prefix < 0 or n_prefix > 32:
+            raise RuntimeError(
+                f"Unexpected token count {toks.shape[1]} for {gh}x{gw}={expected_patches} patches"
+            )
+        patches = toks[:, n_prefix:, :]
+        return {
+            "h": patches,
+            "z": patches,
+            "grid_hw": torch.tensor([gh, gw], device=images.device, dtype=torch.long),
+        }
+
+    def encode_dense(self, frames: Tensor, *, layer: int = -1) -> dict[str, Tensor]:
+        if frames.ndim != 5:
+            raise ValueError(f"Expected 5D frames (B, K, 3, H, W), got {tuple(frames.shape)}")
+        bsz, k_frames, ch, height, width = frames.shape
+        out = self.encode_image_zero_shot(frames.reshape(bsz * k_frames, ch, height, width), layer=layer)
+        h = out["h"].reshape(bsz, k_frames, -1, out["h"].shape[-1])
+        return {"h": h, "z": h, "grid_hw": out["grid_hw"]}
+
+
+def load_huggingface_vit_backbone(
+    model_id_or_path: str,
+    *,
+    control_arm: str | None = None,
+    step: int = 0,
+    frame_views_seen: int | None = None,
+    device: torch.device | str | None = None,
+    local_files_only: bool = False,
+) -> LoadedCheckpoint:
+    """Load a HuggingFace ViT/DINOv2/DINOv3 model (e.g. ``mcxfrank/babyview-dino-vitb16``) for evaluation."""
+    from transformers import AutoImageProcessor, AutoModel
+
+    dev = _resolve_device(device)
+    mean = _IMAGENET_MEAN
+    std = _IMAGENET_STD
+    try:
+        proc = AutoImageProcessor.from_pretrained(model_id_or_path, local_files_only=local_files_only)
+        raw_mean = getattr(proc, "image_mean", None)
+        raw_std = getattr(proc, "image_std", None)
+        if raw_mean is not None and len(raw_mean) == 3:
+            mean = (float(raw_mean[0]), float(raw_mean[1]), float(raw_mean[2]))
+        if raw_std is not None and len(raw_std) == 3:
+            std = (float(raw_std[0]), float(raw_std[1]), float(raw_std[2]))
+    except Exception:
+        pass
+
+    hf_model = AutoModel.from_pretrained(model_id_or_path, local_files_only=local_files_only)
+    patch_size = int(getattr(hf_model.config, "patch_size", 16))
+    adapter = HuggingFaceViTBackbone(hf_model, patch_size=patch_size, image_mean=mean, image_std=std)
+    adapter.to(dev).eval()
+    arm_label = control_arm or Path(model_id_or_path).name.replace("-", "_")
+    return wrap_vision_backbone(
+        adapter,
+        control_arm=arm_label,
+        patch_size=patch_size,
+        step=step,
+        frame_views_seen=frame_views_seen,
+        prefix_tier="external",
+        device=dev,
     )
 
 
@@ -392,18 +593,49 @@ def preprocess_rgb_frames(
     return x.clamp(-1.0, 1.0)
 
 
+def _normalize_extracted_features(feats: Tensor, feature_norm: FeatureNorm) -> Tensor:
+    f32 = feats.float()
+    if feature_norm == "none":
+        return f32
+    if feature_norm == "layernorm":
+        return F.layer_norm(f32, (f32.shape[-1],))
+    raise ValueError(f"feature_norm must be 'none' or 'layernorm', got {feature_norm!r}")
+
+
+def _call_encode_image(vision: VisionBackbone, batch: Tensor, *, layer: int) -> dict[str, Tensor]:
+    if layer == -1:
+        return vision.encode_image_zero_shot(batch)
+    sig = inspect.signature(vision.encode_image_zero_shot)
+    if "layer" not in sig.parameters:
+        raise ValueError(f"{type(vision).__name__}.encode_image_zero_shot does not support layer={layer}")
+    return vision.encode_image_zero_shot(batch, layer=layer)  # type: ignore[call-arg]
+
+
+def _call_encode_dense(vision: VisionBackbone, clips: Tensor, *, layer: int) -> dict[str, Tensor]:
+    if layer == -1:
+        return vision.encode_dense(clips)
+    sig = inspect.signature(vision.encode_dense)
+    if "layer" not in sig.parameters:
+        raise ValueError(f"{type(vision).__name__}.encode_dense does not support layer={layer}")
+    return vision.encode_dense(clips, layer=layer)  # type: ignore[call-arg]
+
+
 @torch.no_grad()
 def extract_image_patch_features(
     vision: VisionBackbone,
     images: Tensor,
     *,
     feature_space: FeatureSpace = "h",
+    feature_layer: int = -1,
+    feature_norm: FeatureNorm = "none",
     batch_size: int = 32,
     use_bf16: bool = True,
 ) -> Tensor:
     """Extract unplugged single-frame patch features ``(N, H_p, W_p, D)`` in float32."""
     if feature_space not in ("h", "z"):
         raise ValueError(f"feature_space must be 'h' or 'z', got {feature_space!r}")
+    if feature_norm not in ("none", "layernorm"):
+        raise ValueError(f"feature_norm must be 'none' or 'layernorm', got {feature_norm!r}")
     if images.ndim != 4:
         raise ValueError(f"Expected 4D images (N, 3, H, W), got {tuple(images.shape)}")
     if images.shape[0] == 0:
@@ -417,13 +649,66 @@ def extract_image_patch_features(
     for start in range(0, images.shape[0], max(1, batch_size)):
         batch = images[start : start + batch_size].to(device=device, non_blocking=True)
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-            out = vision.encode_image_zero_shot(batch)
-        feats = out[feature_space].float()
+            out = _call_encode_image(vision, batch, layer=feature_layer)
+        raw_feats = out[feature_space] if feature_space in out else out["h"]
+        feats = _normalize_extracted_features(raw_feats, feature_norm)
         gh = int(out["grid_hw"][0].item())
         gw = int(out["grid_hw"][1].item())
         chunks.append(feats.reshape(batch.shape[0], gh, gw, -1).cpu())
 
     return torch.cat(chunks, dim=0)
+
+
+@torch.no_grad()
+def extract_pair_in_context_features(
+    vision: VisionBackbone,
+    query_images: Tensor,
+    target_images: Tensor,
+    *,
+    feature_space: FeatureSpace = "h",
+    feature_layer: int = -1,
+    feature_norm: FeatureNorm = "none",
+    batch_size: int = 16,
+    use_bf16: bool = True,
+) -> tuple[Tensor, Tensor]:
+    """Encode ``(query_images, target_images)`` jointly as 2-frame clips ``(N, 2, 3, H, W)``.
+
+    Returns ``(query_feats, target_feats)`` each of shape ``(N, H_p, W_p, D)`` in float32,
+    so ``target_feats`` attends causally to ``query_feats`` across arbitrary frame gaps
+    or stereo baselines.
+    """
+    if feature_space not in ("h", "z"):
+        raise ValueError(f"feature_space must be 'h' or 'z', got {feature_space!r}")
+    if feature_norm not in ("none", "layernorm"):
+        raise ValueError(f"feature_norm must be 'none' or 'layernorm', got {feature_norm!r}")
+    if query_images.ndim != 4 or query_images.shape != target_images.shape:
+        raise ValueError(
+            f"Expected matching 4D (N, 3, H, W) tensors, got {tuple(query_images.shape)} vs {tuple(target_images.shape)}"
+        )
+    if query_images.shape[0] == 0:
+        raise ValueError("query_images batch must be non-empty")
+
+    device = _resolve_backbone_device(vision)
+    device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    amp_enabled = use_bf16 and device.type == "cuda"
+    q_chunks: list[Tensor] = []
+    t_chunks: list[Tensor] = []
+
+    step = max(1, batch_size)
+    for start in range(0, query_images.shape[0], step):
+        q_b = query_images[start : start + step]
+        t_b = target_images[start : start + step]
+        clips = torch.stack([q_b, t_b], dim=1).to(device=device, non_blocking=True)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            out = _call_encode_dense(vision, clips, layer=feature_layer)
+        raw_feats = out[feature_space] if feature_space in out else out["h"]
+        feats = _normalize_extracted_features(raw_feats, feature_norm)
+        gh = int(out["grid_hw"][0].item())
+        gw = int(out["grid_hw"][1].item())
+        q_chunks.append(feats[:, 0].reshape(q_b.shape[0], gh, gw, -1).cpu())
+        t_chunks.append(feats[:, 1].reshape(t_b.shape[0], gh, gw, -1).cpu())
+
+    return torch.cat(q_chunks, dim=0), torch.cat(t_chunks, dim=0)
 
 
 @torch.no_grad()
@@ -434,6 +719,8 @@ def extract_video_patch_features(
     encoding_mode: EncodingMode = "multi_frame",
     clip_len: int = 6,
     feature_space: FeatureSpace = "h",
+    feature_layer: int = -1,
+    feature_norm: FeatureNorm = "none",
     batch_size: int = 16,
     use_bf16: bool = True,
 ) -> Tensor:
@@ -445,6 +732,8 @@ def extract_video_patch_features(
         raise ValueError("Video frames must be non-empty")
     if feature_space not in ("h", "z"):
         raise ValueError(f"feature_space must be 'h' or 'z', got {feature_space!r}")
+    if feature_norm not in ("none", "layernorm"):
+        raise ValueError(f"feature_norm must be 'none' or 'layernorm', got {feature_norm!r}")
     if clip_len < 1:
         raise ValueError(f"clip_len must be >= 1, got {clip_len}")
 
@@ -453,6 +742,8 @@ def extract_video_patch_features(
             vision,
             frames,
             feature_space=feature_space,
+            feature_layer=feature_layer,
+            feature_norm=feature_norm,
             batch_size=batch_size,
             use_bf16=use_bf16,
         )
@@ -466,10 +757,11 @@ def extract_video_patch_features(
     k_init = min(t_total, clip_len)
     init_clip = frames[:k_init].unsqueeze(0).to(device=device, non_blocking=True)
     with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-        init_out = vision.encode_dense(init_clip)
+        init_out = _call_encode_dense(vision, init_clip, layer=feature_layer)
     gh = int(init_out["grid_hw"][0].item())
     gw = int(init_out["grid_hw"][1].item())
-    prefix_feats = init_out[feature_space][0].float().reshape(k_init, gh, gw, -1).cpu()
+    raw_init = init_out[feature_space] if feature_space in init_out else init_out["h"]
+    prefix_feats = _normalize_extracted_features(raw_init[0], feature_norm).reshape(k_init, gh, gw, -1).cpu()
 
     if t_total <= clip_len:
         return prefix_feats
@@ -482,8 +774,11 @@ def extract_video_patch_features(
         clips = torch.stack([frames[t - clip_len + 1 : t + 1] for t in idx_chunk], dim=0)
         clips = clips.to(device=device, non_blocking=True)
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-            out = vision.encode_dense(clips)
-        last_feats = out[feature_space][:, -1].float().reshape(len(idx_chunk), gh, gw, -1).cpu()
+            out = _call_encode_dense(vision, clips, layer=feature_layer)
+        raw_tail = out[feature_space] if feature_space in out else out["h"]
+        last_feats = _normalize_extracted_features(raw_tail[:, -1], feature_norm).reshape(
+            len(idx_chunk), gh, gw, -1
+        ).cpu()
         tail_chunks.append(last_feats)
 
     return torch.cat(tail_chunks, dim=0)

@@ -4,8 +4,8 @@
 #SBATCH -c 16
 #SBATCH --mem=32G
 #SBATCH -t 40:00:00
-#SBATCH -o /scratch/juno/dal503972/stage0_regime_a/logs/nested-dl-%j.out
-#SBATCH -e /scratch/juno/dal503972/stage0_regime_a/logs/nested-dl-%j.err
+#SBATCH -o /scratch/juno/%u/stage0_regime_a/logs/nested-dl-%j.out
+#SBATCH -e /scratch/juno/%u/stage0_regime_a/logs/nested-dl-%j.err
 set -euo pipefail
 
 # Overnight child-balanced nested-prefix download (10% -> 25% -> 50% -> 100% + extra BV-main IMU).
@@ -15,10 +15,18 @@ export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
-REPO_DIR="${REPO_DIR:-/scratch/juno/dal503972/stage0_regime_a/repo}"
-STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/dal503972/stage0_regime_a}"
-SECRETS_DIR="${SECRETS_DIR:-/home/dal503972/.secrets}"
-PY="${PY:-/work/dal503972/embodied_phase3/envs/oscar/bin/python}"
+STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/${USER}/stage0_regime_a}"
+if [[ -z "${REPO_DIR:-}" ]]; then
+    if [[ -n "${SLURM_SUBMIT_DIR:-}" && -d "${SLURM_SUBMIT_DIR}/nursery" ]]; then
+        REPO_DIR="${SLURM_SUBMIT_DIR}"
+    elif [[ -d "/work/${USER}/nursery_v1" ]]; then
+        REPO_DIR="/work/${USER}/nursery_v1"
+    else
+        REPO_DIR="${STAGING_ROOT}/repo"
+    fi
+fi
+SECRETS_DIR="${SECRETS_DIR:-/home/${USER}/.secrets}"
+PY="${PY:-/work/${USER}/embodied_phase3/envs/oscar/bin/python}"
 DL_WORKERS="${DL_WORKERS:-8}"
 
 MANIFEST="$STAGING_ROOT/manifests/babyview_nested_prefix_manifest.private.json"

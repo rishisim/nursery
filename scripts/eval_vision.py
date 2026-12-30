@@ -48,32 +48,78 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Also evaluate a Step-0 randomly initialized unplugged CausalVideoEncoder.",
     )
+    parser.add_argument(
+        "--hf-backbone",
+        type=str,
+        action="append",
+        default=[],
+        help="Optional HuggingFace ViT backbone ID or local cache path (repeatable).",
+    )
+    parser.add_argument(
+        "--hf-local-files-only",
+        action="store_true",
+        default=None,
+        help="Load HuggingFace backbones strictly from local HF cache without network calls.",
+    )
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--precision", type=str, default=None, choices=("bf16", "fp32"))
+    parser.add_argument("--feature-space", type=str, default=None, choices=("h", "z"))
+    parser.add_argument("--feature-layer", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--babyview-staging-root", type=Path, default=None)
     parser.add_argument("--babyview-manifest", type=Path, default=None)
     parser.add_argument("--babyview-video-dir", type=Path, default=None)
+    parser.add_argument("--babyview-prefix-tier", type=str, default=None)
     parser.add_argument("--val-control-arm", type=str, default=None, choices=VALID_CONTROL_ARMS)
     parser.add_argument("--tapvid-path", type=Path, default=None)
+    parser.add_argument(
+        "--tracking-encoding-mode",
+        type=str,
+        default=None,
+        choices=("multi_frame", "pair_in_context", "single_frame", "both", "all"),
+    )
     parser.add_argument("--dense-depth-manifest", type=Path, default=None)
     parser.add_argument("--rel-depth-manifest", type=Path, default=None)
+    parser.add_argument("--stereo-depth-path", type=Path, default=None)
+    parser.add_argument(
+        "--stereo-encoding-mode",
+        type=str,
+        default=None,
+        choices=("pair_in_context", "single_frame", "both"),
+    )
+    parser.add_argument("--spelke-path", type=Path, default=None)
+    parser.add_argument("--physics-dir", type=Path, default=None)
     return parser
 
 
 def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
-    overrides: dict[str, Any] = {"runtime": {}, "babyview": {}, "point_tracking": {}, "depth": {}}
+    overrides: dict[str, Any] = {
+        "runtime": {},
+        "babyview": {},
+        "point_tracking": {},
+        "depth": {},
+        "segmentation": {},
+        "physics": {},
+    }
     if args.all_checkpoints:
         overrides["runtime"]["all_checkpoints"] = True
     if args.include_random_baseline:
         overrides["runtime"]["include_random_baseline"] = True
+    if args.hf_backbone:
+        overrides["runtime"]["external_hf_backbones"] = list(args.hf_backbone)
+    if args.hf_local_files_only:
+        overrides["runtime"]["hf_local_files_only"] = True
     if args.out_dir is not None:
         overrides["runtime"]["out_dir"] = str(args.out_dir)
     if args.device is not None:
         overrides["runtime"]["device"] = args.device
     if args.precision is not None:
         overrides["runtime"]["precision"] = args.precision
+    if args.feature_space is not None:
+        overrides["runtime"]["feature_space"] = args.feature_space
+    if args.feature_layer is not None:
+        overrides["runtime"]["feature_layer"] = args.feature_layer
     if args.seed is not None:
         overrides["runtime"]["seed"] = args.seed
     if args.babyview_staging_root is not None:
@@ -82,14 +128,26 @@ def _build_overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["babyview"]["manifest_path"] = str(args.babyview_manifest)
     if args.babyview_video_dir is not None:
         overrides["babyview"]["video_dir"] = str(args.babyview_video_dir)
+    if args.babyview_prefix_tier is not None:
+        overrides["babyview"]["prefix_tier"] = args.babyview_prefix_tier
     if args.val_control_arm is not None:
         overrides["babyview"]["control_arm"] = args.val_control_arm
     if args.tapvid_path is not None:
         overrides["point_tracking"]["dataset_path"] = str(args.tapvid_path)
+    if args.tracking_encoding_mode is not None:
+        overrides["point_tracking"]["encoding_mode"] = args.tracking_encoding_mode
     if args.dense_depth_manifest is not None:
         overrides["depth"]["dense_manifest"] = str(args.dense_depth_manifest)
     if args.rel_depth_manifest is not None:
         overrides["depth"]["relative_manifest"] = str(args.rel_depth_manifest)
+    if args.stereo_depth_path is not None:
+        overrides["depth"]["stereo_dataset"] = str(args.stereo_depth_path)
+    if args.stereo_encoding_mode is not None:
+        overrides["depth"]["stereo_encoding_mode"] = args.stereo_encoding_mode
+    if args.spelke_path is not None:
+        overrides["segmentation"]["dataset_path"] = str(args.spelke_path)
+    if args.physics_dir is not None:
+        overrides["physics"]["dataset_dir"] = str(args.physics_dir)
     return overrides
 
 

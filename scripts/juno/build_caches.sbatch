@@ -18,9 +18,19 @@ export MKL_NUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
 export RAYON_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
+export HF_HOME="${HF_HOME:-/work/${USER}/.cache/huggingface}"
+export TORCH_HOME="${TORCH_HOME:-/work/${USER}/.cache/torch}"
 
 STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/${USER}/stage0_regime_a}"
-REPO_DIR="${REPO_DIR:-${STAGING_ROOT}/repo}"
+if [[ -z "${REPO_DIR:-}" ]]; then
+    if [[ -n "${SLURM_SUBMIT_DIR:-}" && -f "${SLURM_SUBMIT_DIR}/scripts/build_caches.py" ]]; then
+        REPO_DIR="${SLURM_SUBMIT_DIR}"
+    elif [[ -d "/work/${USER}/nursery_v1" ]]; then
+        REPO_DIR="/work/${USER}/nursery_v1"
+    else
+        REPO_DIR="${STAGING_ROOT}/repo"
+    fi
+fi
 PY="${PY:-/work/${USER}/embodied_phase3/envs/oscar/bin/python}"
 MANIFEST="${MANIFEST:-${STAGING_ROOT}/manifests/babyview_nested_prefix_manifest.private.json}"
 PREFIX_TIER="${PREFIX_TIER:-25%}"

@@ -354,3 +354,115 @@ def test_depth_probes_sparse_val_fallback_to_default_lambda(tmp_path: Path) -> N
         loaded, tr_rel, te_rel, config=RelativeDepthConfig(height=48, width=64, seed=0, use_bf16=False)
     )
     assert res_r["selected_ridge_lambda"] == default_lam
+
+
+def test_stereo_depth_disparity_ordering_zoom_and_tie(tmp_path: Path) -> None:
+    from nursery.eval.checkpoints import wrap_vision_backbone
+    from nursery.eval.depth import (
+        StereoDepthConfig,
+        evaluate_stereo_depth,
+        load_stereo_depth_dataset,
+    )
+
+    class _ColorIdentityViT(torch.nn.Module):
+        def __init__(self, patch_size: int = 16) -> None:
+            super().__init__()
+            self.patch_size = patch_size
+
+        def encode_image_zero_shot(self, images: torch.Tensor, *, layer: int = -1) -> dict[str, torch.Tensor]:
+            _ = layer
+            ps = self.patch_size
+            b, c, hh, ww = images.shape
+            gh, gw = hh // ps, ww // ps
+            h = images.reshape(b, c, gh, ps, gw, ps).mean(dim=(3, 5)).permute(0, 2, 3, 1).reshape(b, gh * gw, c)
+            return {"h": h, "z": h, "grid_hw": torch.tensor([gh, gw], dtype=torch.long)}
+
+        def encode_dense(self, frames: torch.Tensor, *, layer: int = -1) -> dict[str, torch.Tensor]:
+            b, k, c, hh, ww = frames.shape
+            out = self.encode_image_zero_shot(frames.reshape(b * k, c, hh, ww), layer=layer)
+            return {"h": out["h"].reshape(b, k, -1, c), "z": out["z"].reshape(b, k, -1, c), "grid_hw": out["grid_hw"]}
+
+    # Build a synthetic stereo pair (128x128):
+    # - Point 0 (red block, CLOSER): shifts horizontally by 32 px (from x=32..48 to x=64..80 -> disparity 0.25)
+    # - Point 1 (blue block, FARTHER): shifts horizontally by 0 px (stays at x=96..112 -> disparity 0.0)
+    st_dir = tmp_path / "stereo_depth"
+    frames_dir = st_dir / "frames"
+    frames_dir.mkdir(parents=True)
+
+    q_img = np.full((128, 128, 3), 40, dtype=np.uint8)
+    t_img = np.full((128, 128, 3), 40, dtype=np.uint8)
+    # Red closer object in top half: shifts from col [32,48) -> [64,80)
+    q_img[16:32, 32:48] = [250, 10, 10]
+    t_img[16:32, 64:80] = [250, 10, 10]
+    # Blue farther object in bottom half: stays at col [96,112)
+    q_img[80:96, 96:112] = [10, 10, 250]
+    t_img[80:96, 96:112] = [10, 10, 250]
+
+    Image.fromarray(q_img).save(frames_dir / "q0.png")
+    Image.fromarray(t_img).save(frames_dir / "t0.png")
+
+    entries = [
+        {
+            "uid": "000,000,kitti_1000_0001_point0",
+            "dataset_name": "kitti_1000",
+            "query_frame_file": "q0.png",
+            "target_frame_file": "t0.png",
+            "query_x_raster": 40.0 / 128.0,
+            "query_y_raster": 24.0 / 128.0,
+            "depth": 5.0,
+        },
+        {
+            "uid": "000,000,kitti_1000_0001_point1",
+            "dataset_name": "kitti_1000",
+            "query_frame_file": "q0.png",
+            "target_frame_file": "t0.png",
+            "query_x_raster": 104.0 / 128.0,
+            "query_y_raster": 88.0 / 128.0,
+            "depth": 20.0,
+        },
+        {
+            "uid": "001,001,kitti_500_flipud_0002_point0",
+            "dataset_name": "kitti_500_flipud",
+            "query_frame_file": "q0.png",
+            "target_frame_file": "t0.png",
+            "query_x_raster": 104.0 / 128.0,
+            "query_y_raster": 88.0 / 128.0,
+            "depth": 20.0,
+        },
+        {
+            "uid": "001,001,kitti_500_flipud_0002_point1",
+            "dataset_name": "kitti_500_flipud",
+            "query_frame_file": "q0.png",
+            "target_frame_file": "t0.png",
+            "query_x_raster": 40.0 / 128.0,
+            "query_y_raster": 24.0 / 128.0,
+            "depth": 5.0,
+        },
+    ]
+    (st_dir / "dataset.json").write_text(json.dumps(entries), encoding="utf-8")
+
+    pairs = load_stereo_depth_dataset(st_dir)
+    assert len(pairs) == 2
+    assert pairs[0].depth0 < pairs[0].depth1 and pairs[1].depth1 < pairs[1].depth0
+
+    wrapped = wrap_vision_backbone(_ColorIdentityViT(patch_size=16), control_arm="color_id", patch_size=16, step=10)
+    for zoom_iters in (0, 2):
+        res = evaluate_stereo_depth(
+            wrapped,
+            pairs,
+            config=StereoDepthConfig(
+                height=128,
+                width=128,
+                encoding_mode="pair_in_context",
+                readout="argmax",
+                zoom_iters=zoom_iters,
+                bootstrap_resamples=50,
+                use_bf16=False,
+            ),
+        )
+        assert res["benchmark"] == "stereo_depth"
+        assert res["n_pairs"] == 2
+        assert res["stereo_depth_acc"] == pytest.approx(1.0, abs=1e-6)
+        assert res["kitti_1000_acc"] == pytest.approx(1.0, abs=1e-6)
+        assert res["kitti_500_flipud_acc"] == pytest.approx(1.0, abs=1e-6)
+        assert 0.0 <= res["stereo_ratio_mean"] <= 1.0

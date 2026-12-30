@@ -320,3 +320,125 @@ def test_babyview_missing_video_dir_raises_clean_value_error(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="video_dir"):
         eval_runner.run_vision_evaluation(cfg, [run_dir], write_outputs=False)
+
+
+def test_eval_vision_cli_stereo_spelke_physics_and_phase_a_cleanup(tmp_path: Path, monkeypatch) -> None:
+    import h5py
+
+    run_dir = tmp_path / "arm_full_suite"
+    trainer = Trainer(_tiny_exp_config(control_arm="real_imu", height=64, width=64), device=torch.device("cpu"))
+    trainer.step = 4
+    trainer.save_checkpoint(run_dir)
+
+    rng = np.random.default_rng(5)
+    # 1. Tiny stereo_depth dir
+    st_dir = tmp_path / "stereo"
+    (st_dir / "frames").mkdir(parents=True)
+    Image.fromarray(rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)).save(st_dir / "frames" / "q.png")
+    Image.fromarray(rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)).save(st_dir / "frames" / "t.png")
+    (st_dir / "dataset.json").write_text(
+        json.dumps(
+            [
+                {
+                    "uid": "000,000,kitti_1000_01_point0",
+                    "dataset_name": "kitti_1000",
+                    "query_frame_file": "q.png",
+                    "target_frame_file": "t.png",
+                    "query_x_raster": 0.25,
+                    "query_y_raster": 0.25,
+                    "depth": 5.0,
+                },
+                {
+                    "uid": "000,000,kitti_1000_01_point1",
+                    "dataset_name": "kitti_1000",
+                    "query_frame_file": "q.png",
+                    "target_frame_file": "t.png",
+                    "query_x_raster": 0.75,
+                    "query_y_raster": 0.75,
+                    "depth": 15.0,
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Tiny SpelkeBench H5
+    h5_path = tmp_path / "spelke.h5"
+    with h5py.File(h5_path, "w") as hf:
+        g = hf.create_group("spelke01")
+        g.create_dataset("rgb", data=rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8))
+        seg = np.zeros((1, 64, 64), dtype=np.uint8)
+        seg[0, 16:48, 16:48] = 1
+        g.create_dataset("segment", data=seg)
+
+    # 3. Tiny Intuitive Physics dir
+    phys_dir = tmp_path / "phys"
+    kf = phys_dir / "keyframes" / "1.cohesion" / "v0"
+    sm = phys_dir / "segment_masks" / "1.cohesion" / "v0"
+    kf.mkdir(parents=True)
+    sm.mkdir(parents=True)
+    Image.fromarray(rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)).save(kf / "frame_02.png")
+    Image.fromarray(rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)).save(kf / "frame_03.png")
+    m = np.zeros((64, 64), dtype=np.uint8)
+    m[16:48, 16:48] = 1
+    np.save(sm / "frame2_primary_mask.npy", m)
+    np.save(sm / "frame3_primary_mask.npy", m)
+    np.save(sm / "frame2_overall_mask.npy", m)
+    np.save(sm / "frame3_overall_mask.npy", m)
+    (phys_dir / "annotations.csv").write_text(
+        "category,video_id,factual_x,factual_y\n1.cohesion,v0,256,256\n",
+        encoding="utf-8",
+    )
+
+    # Verify Phase A (physics) frees full learner BEFORE Phase B (stereo + spelke).
+    phys_learner_refs: list[weakref.ref[torch.nn.Module]] = []
+    alive_in_phase_b: list[bool] = []
+    orig_phys = eval_runner.evaluate_intuitive_physics
+    orig_stereo = eval_runner.evaluate_stereo_depth
+
+    def _spy_phys(loaded, *args, **kwargs):
+        assert loaded.learner is not None
+        phys_learner_refs.append(weakref.ref(loaded.learner))
+        return orig_phys(loaded, *args, **kwargs)
+
+    def _spy_stereo(loaded, *args, **kwargs):
+        assert loaded.learner is None
+        alive_in_phase_b.append(any(r() is not None for r in phys_learner_refs))
+        return orig_stereo(loaded, *args, **kwargs)
+
+    monkeypatch.setattr(eval_runner, "evaluate_intuitive_physics", _spy_phys)
+    monkeypatch.setattr(eval_runner, "evaluate_stereo_depth", _spy_stereo)
+
+    eval_yaml = tmp_path / "vision_sub.yaml"
+    eval_yaml.write_text(
+        "runtime:\n  precision: fp32\n  device: cpu\n"
+        "depth:\n  stereo_height: 64\n  stereo_width: 64\n  bootstrap_resamples: 20\n"
+        "segmentation:\n  feat_res: 64\n  out_res: 64\n  bootstrap_resamples: 20\n"
+        "physics:\n  height: 64\n  width: 64\n  seeds: [0]\n  bootstrap_resamples: 20\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_full"
+    cli = _load_eval_cli_module()
+    rc = cli.main(
+        [
+            "--config",
+            str(eval_yaml),
+            "--checkpoint",
+            str(run_dir),
+            "--include-random-baseline",
+            "--stereo-depth-path",
+            str(st_dir),
+            "--spelke-path",
+            str(h5_path),
+            "--physics-dir",
+            str(phys_dir),
+            "--out-dir",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    assert alive_in_phase_b == [False, False]
+    rows = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))["results"]
+    # Checkpoint runs physics + stereo + spelke (3); random_init runs stereo + spelke (2) -> 5 rows.
+    assert len(rows) == 5
+    assert {r["benchmark"] for r in rows} == {"intuitive_physics", "stereo_depth", "spelke_segmentation"}

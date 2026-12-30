@@ -1,0 +1,40 @@
+# Canonical Regime A Stage 2 Unplugged Language Grounding & Grammar Evaluation
+# Evaluates unplugged (CausalVideoEncoder, CausalLanguageEncoder) checkpoints
+# across Machine-DevBench, Zorro (13 grammatical tasks), and LongTail-Swap / VP-Swap.
+
+runtime:
+  feature_space: "h"
+  feature_layer: -1
+  precision: "bf16"
+  seed: 0
+  all_checkpoints: false
+  device: null
+  out_dir: "outputs/eval/language"
+
+babyview:
+  staging_root: ""
+  manifest_path: ""
+  video_dir: ""
+  imu_cache_dir: ""
+  flow_cache_dir: ""
+  split: "val"
+  prefix_tier: "all"
+  control_arm: null
+  batch_size: 4
+  max_batches: 32
+  num_workers: 2
+  max_geometry_patches: 4096
+  enforce_common_recordings: true
+
+grounding:
+  machine_devbench_dir: ""
+  zorro_dir: ""
+  ltswap_dir: ""
+  tokenizer_json: ""
+  height: 256
+  width: 256
+  styles: ["realistic", "cartoon"]
+  lse_temp: null
+  batch_size: 64
+  max_trials_per_task: null
+  bootstrap_resamples: 1000

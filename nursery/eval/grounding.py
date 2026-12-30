@@ -1,0 +1,798 @@
+"""Unplugged Stage 2 cross-modal language grounding & grammar safety evaluations.
+
+Evaluates an unplugged ``(CausalVideoEncoder, CausalLanguageEncoder)`` pair with
+``ActionEncoder`` and ``WorldPredictor`` physically absent:
+1. ``Machine-DevBench`` (``EgoBabyVLM`` lexical + grammatical image-text grounding
+   across ``realistic`` and ``cartoon`` styles, using the exact length-debiased
+   masked ``logsumexp`` alignment similarity trained by ``CausalNortonLoss``).
+2. ``Zorro`` (13 minimal-pair grammatical phenomena via exact autoregressive
+   log-probability ``log P(w_1..w_m, <eos> | <bos>)``).
+3. ``LongTail-Swap`` & ``VP-Swap`` (``wordswap``, ``agrswap``, ``inflswap``, and
+   ``visual`` property swaps across logarithmic frequency bins).
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from nursery.data.tokenizer import BOS_ID, PAD_ID, encode_utterance
+from nursery.eval.checkpoints import LoadedCheckpoint, preprocess_rgb_frames
+from nursery.eval.probes import (
+    choice_credit,
+    clustered_bootstrap_ci,
+    load_rgb_image,
+    read_manifest_records,
+)
+from nursery.models.language import CausalLanguageEncoder
+
+MACHINE_DEVBENCH_LEXICAL_POS: tuple[str, ...] = ("nouns", "verbs", "adjectives")
+MACHINE_DEVBENCH_STYLES: tuple[str, ...] = ("realistic", "cartoon")
+_LOW_FREQ_MERGE: frozenset[str] = frozenset({"[1,2)", "[2,4)"})
+
+ZORRO_TASKS: tuple[str, ...] = (
+    "anaphor_agreement",
+    "argument_structure",
+    "binding",
+    "determiner_noun_agreement",
+    "ellipsis",
+    "filler_gap",
+    "irregular_forms",
+    "island_effects",
+    "npi_licensing",
+    "quantifiers",
+    "subject_verb_agreement",
+    "case_subjective_pronoun",
+    "local_attractor",
+)
+
+LTSWAP_TASK_TYPES: tuple[str, ...] = ("wordswap", "visual", "agrswap", "inflswap")
+LTSWAP_NUM_BINS: int = 11  # [0,1), [1,2), [2,4), ..., [512, inf)
+
+
+@dataclass(frozen=True)
+class MachineDevBenchConfig:
+    """Configuration for unplugged Machine-DevBench evaluation."""
+
+    height: int = 256
+    width: int = 256
+    styles: tuple[str, ...] = MACHINE_DEVBENCH_STYLES
+    lse_temp: float | None = None
+    max_utt_tokens: int = 64
+    batch_size: int = 32
+    max_trials_per_task: int | None = None
+    bootstrap_resamples: int = 1000
+    seed: int = 0
+    use_bf16: bool = True
+
+
+@dataclass(frozen=True)
+class ZorroConfig:
+    """Configuration for Zorro minimal-pair grammatical evaluation."""
+
+    max_seq_tokens: int = 128
+    batch_size: int = 64
+    max_pairs_per_task: int | None = None
+    bootstrap_resamples: int = 1000
+    seed: int = 0
+    use_bf16: bool = True
+
+
+@dataclass(frozen=True)
+class LTSwapConfig:
+    """Configuration for LongTail-Swap & VP-Swap minimal-pair evaluation."""
+
+    task_types: tuple[str, ...] = LTSWAP_TASK_TYPES
+    max_seq_tokens: int = 128
+    batch_size: int = 64
+    max_pairs_per_task: int | None = None
+    bootstrap_resamples: int = 1000
+    seed: int = 0
+    use_bf16: bool = True
+
+
+def _merge_freq_bin(label: str) -> str:
+    return "[1,4)" if label in _LOW_FREQ_MERGE else label
+
+
+def compute_norton_image_text_similarity(
+    img_embed: Tensor,
+    tok_align: Tensor,
+    tok_ids: Tensor,
+    *,
+    lse_temp: float = 0.1,
+    pad_token_id: int = PAD_ID,
+) -> Tensor:
+    """Compute ``(N_img, N_txt)`` length-debiased masked ``logsumexp`` similarity in fp32.
+
+    Matches ``CausalNortonLoss.compute_fine_grained_similarity`` exactly: excludes
+    ``<pad>`` and constant position-0 ``<bos>`` tokens whenever content/EOS tokens exist.
+    """
+    v = F.normalize(img_embed.float(), dim=-1)  # (N_img, D)
+    u = F.normalize(tok_align.float(), dim=-1)  # (N_txt, L, D)
+
+    raw_mask = tok_ids != pad_token_id
+    non_bos = raw_mask & (tok_ids != BOS_ID)
+    tok_mask = torch.where(non_bos.any(dim=-1, keepdim=True), non_bos, raw_mask)  # (N_txt, L)
+
+    has_tok = tok_mask.any(dim=-1)  # (N_txt,)
+    safe_mask = tok_mask.unsqueeze(0) | (~has_tok[None, :, None])  # (1, N_txt, L)
+
+    sim_tok = torch.einsum("id,tld->itl", v, u)  # (N_img, N_txt, L)
+    temp = max(float(lse_temp), 1e-4)
+    scaled = (sim_tok / temp).masked_fill(~safe_mask, -1e4)
+    counts = tok_mask.sum(dim=-1).clamp_min(1).to(dtype=torch.float32)  # (N_txt,)
+    lse = torch.logsumexp(scaled, dim=-1) - torch.log(counts)[None, :]
+    return (temp * lse).masked_fill(~has_tok[None, :], 0.0)
+
+
+@torch.no_grad()
+def _encode_unique_images_clip_embed(
+    loaded: LoadedCheckpoint,
+    image_paths: Sequence[Path],
+    *,
+    height: int,
+    width: int,
+    batch_size: int,
+    use_bf16: bool,
+    stitch_bridge: Tensor | None = None,
+) -> dict[Path, Tensor]:
+    unique_paths = list(dict.fromkeys(image_paths))
+    if not unique_paths:
+        return {}
+    device = loaded.device
+    device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    amp_enabled = use_bf16 and device.type == "cuda"
+    ps = loaded.patch_size
+    bridge_dev = stitch_bridge.to(device=device, dtype=torch.float32) if stitch_bridge is not None else None
+
+    out_map: dict[Path, Tensor] = {}
+    step = max(1, batch_size)
+    for start in range(0, len(unique_paths), step):
+        chunk_paths = unique_paths[start : start + step]
+        imgs = torch.stack(
+            [
+                preprocess_rgb_frames(load_rgb_image(p), height=height, width=width, patch_size=ps)[0]
+                for p in chunk_paths
+            ],
+            dim=0,
+        ).to(device=device, non_blocking=True)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            enc = loaded.vision.encode_image_zero_shot(imgs)
+        if bridge_dev is not None:
+            pooled_h = enc["h"].float().mean(dim=1)
+            emb = F.normalize(pooled_h @ bridge_dev, dim=-1).cpu()
+        elif "clip_embed" in enc:
+            emb = F.normalize(enc["clip_embed"].float(), dim=-1).cpu()
+        else:
+            emb = F.normalize(enc["h"].float().mean(dim=1), dim=-1).cpu()
+        for p, vec in zip(chunk_paths, emb):
+            out_map[p] = vec
+    return out_map
+
+
+@torch.no_grad()
+def _encode_unique_texts_token_align(
+    language: CausalLanguageEncoder,
+    tokenizer: Any,
+    texts: Sequence[str],
+    *,
+    max_tokens: int,
+    batch_size: int,
+    device: torch.device,
+    use_bf16: bool,
+) -> dict[str, tuple[Tensor, Tensor]]:
+    unique_texts = list(dict.fromkeys(texts))
+    if not unique_texts:
+        return {}
+    max_len = min(int(max_tokens), int(language.config.max_seq_len))
+    device_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    amp_enabled = use_bf16 and device.type == "cuda"
+
+    out_map: dict[str, tuple[Tensor, Tensor]] = {}
+    step = max(1, batch_size)
+    for start in range(0, len(unique_texts), step):
+        chunk = unique_texts[start : start + step]
+        ids_list = [encode_utterance(tokenizer, t, max_tokens=max_len)[0] for t in chunk]
+        ids_t = torch.tensor(ids_list, dtype=torch.long, device=device)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            lang_out = language(ids_t, compute_lm_loss=False)
+        align_cpu = lang_out["token_align"].float().cpu()
+        ids_cpu = ids_t.cpu()
+        for txt, al, tid in zip(chunk, align_cpu, ids_cpu):
+            out_map[txt] = (al, tid)
+    return out_map
+
+
+def _discover_machine_devbench_tasks(data_root: Path, style: str) -> list[tuple[str, Path]]:
+    found: list[tuple[str, Path]] = []
+    for pos in MACHINE_DEVBENCH_LEXICAL_POS:
+        manifest = data_root / "Lexical" / pos.capitalize() / f"manifest_{pos}_{style}.json"
+        if manifest.is_file():
+            found.append((f"lex_{pos}", manifest))
+    gram_root = data_root / "Grammatical"
+    if gram_root.is_dir():
+        for entry in sorted(gram_root.iterdir()):
+            if not entry.is_dir() or not entry.name.startswith("gram_"):
+                continue
+            cat = entry.name[len("gram_") :]
+            manifest = entry / f"manifest_grammatical_{cat}_{style}.json"
+            if manifest.is_file():
+                found.append((entry.name, manifest))
+    return found
+
+
+def _aggregate_machine_devbench_records(records: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        by_task[str(rec["task_name"])].append(rec)
+
+    task_accs: dict[str, float] = {}
+    lex_accs: list[float] = []
+    gram_accs: list[float] = []
+
+    for task_name in sorted(by_task):
+        t_recs = by_task[task_name]
+        if task_name.startswith("lex_"):
+            bins: dict[str, list[float]] = defaultdict(list)
+            for r in t_recs:
+                b_lbl = _merge_freq_bin(str(r["freq_bin"]))
+                bins[b_lbl].append(float(r["credit"]))
+            bin_means = [sum(v) / float(len(v)) for v in bins.values() if v]
+            t_acc = sum(bin_means) / float(len(bin_means)) if bin_means else 0.0
+            lex_accs.append(t_acc)
+        else:
+            t_acc = sum(float(r["credit"]) for r in t_recs) / float(len(t_recs)) if t_recs else 0.0
+            gram_accs.append(t_acc)
+        task_accs[task_name] = t_acc
+
+    lex_overall = (sum(lex_accs) / float(len(lex_accs))) if lex_accs else None
+    gram_overall = (sum(gram_accs) / float(len(gram_accs))) if gram_accs else None
+    present_types = [v for v in (lex_overall, gram_overall) if v is not None]
+    overall = (sum(present_types) / float(len(present_types))) if present_types else 0.0
+
+    return {
+        "overall": overall,
+        "lexical": lex_overall,
+        "grammatical": gram_overall,
+        "tasks": task_accs,
+    }
+
+
+@torch.no_grad()
+def evaluate_machine_devbench(
+    loaded: LoadedCheckpoint,
+    language: CausalLanguageEncoder,
+    tokenizer: Any,
+    data_root: Path,
+    *,
+    config: MachineDevBenchConfig | None = None,
+    stitch_bridge: Tensor | None = None,
+) -> dict[str, Any]:
+    """Evaluate unplugged cross-modal lexical & grammatical grounding on ``Machine-DevBench``."""
+    if loaded.learner is not None:
+        raise ValueError("Unplugged Machine-DevBench requires vision/language-only loading (learner must be None).")
+    cfg = config or MachineDevBenchConfig()
+    root = Path(data_root)
+    if not root.is_dir():
+        raise FileNotFoundError("Machine-DevBench data_root not found")
+
+    loaded.vision.eval()
+    language.eval()
+    lse_temp = float(cfg.lse_temp if cfg.lse_temp is not None else loaded.config.loss.norton_lse_temp)
+    pad_id = int(language.config.pad_token_id)
+
+    all_records: list[dict[str, Any]] = []
+    per_style_records: dict[str, list[dict[str, Any]]] = {}
+
+    for style in cfg.styles:
+        tasks = _discover_machine_devbench_tasks(root, style)
+        if not tasks:
+            continue
+        style_trials: list[dict[str, Any]] = []
+        img_paths: list[Path] = []
+        texts: list[str] = []
+
+        for task_name, manifest_path in tasks:
+            raw_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            items = raw_data.get("items", [])
+            if cfg.max_trials_per_task is not None:
+                items = items[: cfg.max_trials_per_task]
+            base_dir = manifest_path.parent
+            is_lex = task_name.startswith("lex_")
+            for idx, item in enumerate(items):
+                if is_lex:
+                    p0 = base_dir / str(item["image_positive"])
+                    p1 = base_dir / str(item["image_negative"])
+                    t0 = str(item["caption_positive"])
+                    img_paths.extend([p0, p1])
+                    texts.append(t0)
+                    cluster = str(item.get("word") or item.get("target_word") or f"{task_name}_{idx}")
+                    fbin = str(item.get("frequency_bin", "unknown"))
+                    style_trials.append(
+                        {
+                            "task_name": task_name,
+                            "is_lex": True,
+                            "img_0": p0,
+                            "img_1": p1,
+                            "txt_a": t0,
+                            "freq_bin": fbin,
+                            "cluster": f"{task_name}:{cluster}",
+                        }
+                    )
+                else:
+                    p0 = base_dir / str(item["image_0"])
+                    p1 = base_dir / str(item["image_1"])
+                    ta = str(item["caption_a"])
+                    tb = str(item["caption_b"])
+                    img_paths.extend([p0, p1])
+                    texts.extend([ta, tb])
+                    cluster = str(item.get("pair_id") or item.get("phenomenon") or f"{task_name}_{idx}")
+                    fbin = str(item.get("freq_bin", "unknown"))
+                    style_trials.append(
+                        {
+                            "task_name": task_name,
+                            "is_lex": False,
+                            "img_0": p0,
+                            "img_1": p1,
+                            "txt_a": ta,
+                            "txt_b": tb,
+                            "freq_bin": fbin,
+                            "cluster": f"{task_name}:{cluster}",
+                        }
+                    )
+
+        img_map = _encode_unique_images_clip_embed(
+            loaded,
+            img_paths,
+            height=cfg.height,
+            width=cfg.width,
+            batch_size=cfg.batch_size,
+            use_bf16=cfg.use_bf16,
+            stitch_bridge=stitch_bridge,
+        )
+        txt_map = _encode_unique_texts_token_align(
+            language,
+            tokenizer,
+            texts,
+            max_tokens=cfg.max_utt_tokens,
+            batch_size=cfg.batch_size,
+            device=loaded.device,
+            use_bf16=cfg.use_bf16,
+        )
+
+        scored_style: list[dict[str, Any]] = []
+        for tr in style_trials:
+            v_pair = torch.stack([img_map[tr["img_0"]], img_map[tr["img_1"]]], dim=0)
+            if tr["is_lex"]:
+                al_a, id_a = txt_map[tr["txt_a"]]
+                sim = compute_norton_image_text_similarity(
+                    v_pair, al_a.unsqueeze(0), id_a.unsqueeze(0), lse_temp=lse_temp, pad_token_id=pad_id
+                )
+                cred = choice_credit(float(sim[0, 0].item()), float(sim[1, 0].item()))
+            else:
+                al_a, id_a = txt_map[tr["txt_a"]]
+                al_b, id_b = txt_map[tr["txt_b"]]
+                sim = compute_norton_image_text_similarity(
+                    v_pair,
+                    torch.stack([al_a, al_b], dim=0),
+                    torch.stack([id_a, id_b], dim=0),
+                    lse_temp=lse_temp,
+                    pad_token_id=pad_id,
+                )
+                matched = float((sim[0, 0] + sim[1, 1]).item())
+                mismatched = float((sim[0, 1] + sim[1, 0]).item())
+                cred = choice_credit(matched, mismatched)
+
+            rec = {
+                "style": style,
+                "task_name": tr["task_name"],
+                "freq_bin": tr["freq_bin"],
+                "cluster": tr["cluster"],
+                "credit": cred,
+            }
+            scored_style.append(rec)
+            all_records.append(rec)
+        per_style_records[style] = scored_style
+
+    if not all_records:
+        raise RuntimeError("No Machine-DevBench tasks/trials found under data_root")
+
+    pooled = _aggregate_machine_devbench_records(all_records)
+    result: dict[str, Any] = {
+        "benchmark": "machine_devbench",
+        **loaded.metadata_fields(),
+        "height": cfg.height,
+        "width": cfg.width,
+        "lse_temp": lse_temp,
+        "n_styles": len(per_style_records),
+        "n_trials": len(all_records),
+        "chance": 0.5,
+        "overall_acc": round(pooled["overall"], 6),
+    }
+    if pooled["lexical"] is not None:
+        result["lexical_acc"] = round(pooled["lexical"], 6)
+    if pooled["grammatical"] is not None:
+        result["grammatical_acc"] = round(pooled["grammatical"], 6)
+    for t_name, t_acc in sorted(pooled["tasks"].items()):
+        result[f"{t_name}_acc"] = round(t_acc, 6)
+
+    for style, s_recs in sorted(per_style_records.items()):
+        s_agg = _aggregate_machine_devbench_records(s_recs)
+        result[f"{style}_overall_acc"] = round(s_agg["overall"], 6)
+        if s_agg["lexical"] is not None:
+            result[f"{style}_lexical_acc"] = round(s_agg["lexical"], 6)
+        if s_agg["grammatical"] is not None:
+            result[f"{style}_grammatical_acc"] = round(s_agg["grammatical"], 6)
+
+    if cfg.bootstrap_resamples > 0:
+        credits = [float(r["credit"]) for r in all_records]
+        clusters = [str(r["cluster"]) for r in all_records]
+        lo, hi = clustered_bootstrap_ci(
+            credits, cluster_ids=clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+        )
+        result["overall_acc_ci95_lo"], result["overall_acc_ci95_hi"] = round(lo, 6), round(hi, 6)
+        lex_pairs = [(float(r["credit"]), str(r["cluster"])) for r in all_records if str(r["task_name"]).startswith("lex_")]
+        if lex_pairs:
+            llo, lhi = clustered_bootstrap_ci(
+                [v for v, _ in lex_pairs], cluster_ids=[c for _, c in lex_pairs],
+                n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 1,
+            )
+            result["lexical_acc_ci95_lo"], result["lexical_acc_ci95_hi"] = round(llo, 6), round(lhi, 6)
+        gram_pairs = [(float(r["credit"]), str(r["cluster"])) for r in all_records if str(r["task_name"]).startswith("gram_")]
+        if gram_pairs:
+            glo, ghi = clustered_bootstrap_ci(
+                [v for v, _ in gram_pairs], cluster_ids=[c for _, c in gram_pairs],
+                n_resamples=cfg.bootstrap_resamples, seed=cfg.seed + 2,
+            )
+            result["grammatical_acc_ci95_lo"], result["grammatical_acc_ci95_hi"] = round(glo, 6), round(ghi, 6)
+
+    return result
+
+
+@torch.no_grad()
+def score_causal_lm_sentences(
+    language: CausalLanguageEncoder,
+    tokenizer: Any,
+    sentences: Sequence[str],
+    *,
+    max_seq_tokens: int = 128,
+    batch_size: int = 64,
+    device: torch.device | None = None,
+    use_bf16: bool = True,
+) -> list[float]:
+    """Compute exact autoregressive sentence log-probabilities ``log P(w_1..w_m, <eos> | <bos>)``."""
+    if not sentences:
+        return []
+    dev = device if device is not None else next(language.parameters()).device
+    device_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+    amp_enabled = use_bf16 and dev.type == "cuda"
+    max_len = min(int(max_seq_tokens), int(language.config.max_seq_len))
+    pad_id = int(language.config.pad_token_id)
+
+    unique = list(dict.fromkeys(sentences))
+    score_map: dict[str, float] = {}
+    step = max(1, batch_size)
+
+    for start in range(0, len(unique), step):
+        chunk = unique[start : start + step]
+        ids_list = [encode_utterance(tokenizer, s, max_tokens=max_len)[0] for s in chunk]
+        ids_t = torch.tensor(ids_list, dtype=torch.long, device=dev)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            logits = language(ids_t, compute_lm_loss=False)["logits"]
+
+        shift_logits = logits[:, :-1, :].float()
+        shift_targets = ids_t[:, 1:]
+        tok_nll = F.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.shape[-1]),
+            shift_targets.reshape(-1),
+            ignore_index=pad_id,
+            reduction="none",
+        ).reshape(ids_t.shape[0], -1)
+        valid = (shift_targets != pad_id).float()
+        seq_log_probs = (-(tok_nll * valid).sum(dim=-1)).cpu().tolist()
+        for sent, ll in zip(chunk, seq_log_probs):
+            score_map[sent] = float(ll)
+
+    return [score_map[s] for s in sentences]
+
+
+def _load_zorro_pairs(data_dir: Path, *, max_pairs_per_task: int | None = None) -> dict[str, list[tuple[str, str]]]:
+    tasks_out: dict[str, list[tuple[str, str]]] = {}
+    for task in ZORRO_TASKS:
+        json_path = data_dir / f"{task}.json"
+        if not json_path.is_file():
+            continue
+        recs = read_manifest_records(json_path)
+        if max_pairs_per_task is not None:
+            recs = recs[:max_pairs_per_task]
+        pairs = [(str(r["sentence_good"]), str(r["sentence_bad"])) for r in recs]
+        if pairs:
+            tasks_out[task] = pairs
+
+    if tasks_out:
+        return tasks_out
+
+    # Also support raw phueb/Zorro sentences/babyberta/*.txt alternating (bad, good) lines.
+    txt_files = sorted(data_dir.glob("*.txt"))
+    for txt in txt_files:
+        lines = [
+            ln.strip().replace(" .", ".").replace(" ?", "?")
+            for ln in txt.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        pairs = [(lines[i + 1], lines[i]) for i in range(0, len(lines) - 1, 2)]
+        if max_pairs_per_task is not None:
+            pairs = pairs[:max_pairs_per_task]
+        if pairs:
+            tasks_out[txt.stem] = pairs
+    return tasks_out
+
+
+@torch.no_grad()
+def evaluate_zorro(
+    loaded: LoadedCheckpoint,
+    language: CausalLanguageEncoder,
+    tokenizer: Any,
+    data_dir: Path,
+    *,
+    config: ZorroConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate unimodal causal LM grammar safety across Zorro minimal-pair phenomena."""
+    cfg = config or ZorroConfig()
+    root = Path(data_dir)
+    if not root.is_dir():
+        raise FileNotFoundError("Zorro data_dir not found")
+
+    tasks_map = _load_zorro_pairs(root, max_pairs_per_task=cfg.max_pairs_per_task)
+    if not tasks_map:
+        raise ValueError("No Zorro task files found in data_dir")
+
+    language.eval()
+    all_sents: list[str] = []
+    for pairs in tasks_map.values():
+        for good, bad in pairs:
+            all_sents.extend([good, bad])
+
+    ll_list = score_causal_lm_sentences(
+        language,
+        tokenizer,
+        all_sents,
+        max_seq_tokens=cfg.max_seq_tokens,
+        batch_size=cfg.batch_size,
+        device=loaded.device,
+        use_bf16=cfg.use_bf16,
+    )
+
+    cursor = 0
+    task_accs: dict[str, float] = {}
+    all_credits: list[float] = []
+    all_clusters: list[str] = []
+    for task_name in sorted(tasks_map):
+        pairs = tasks_map[task_name]
+        t_creds: list[float] = []
+        for idx, _ in enumerate(pairs):
+            ll_good = ll_list[cursor]
+            ll_bad = ll_list[cursor + 1]
+            cursor += 2
+            cred = choice_credit(ll_good, ll_bad)
+            t_creds.append(cred)
+            all_credits.append(cred)
+            all_clusters.append(f"{task_name}_{idx // 10}")
+        task_accs[task_name] = sum(t_creds) / float(len(t_creds))
+
+    macro_acc = sum(task_accs.values()) / float(len(task_accs))
+    micro_acc = sum(all_credits) / float(len(all_credits))
+    result: dict[str, Any] = {
+        "benchmark": "zorro",
+        **loaded.metadata_fields(),
+        "n_tasks": len(task_accs),
+        "n_pairs": len(all_credits),
+        "chance": 0.5,
+        "zorro_acc": round(macro_acc, 6),
+        "zorro_micro_acc": round(micro_acc, 6),
+    }
+    for t_name, t_acc in sorted(task_accs.items()):
+        result[f"zorro_{t_name}_acc"] = round(t_acc, 6)
+
+    if cfg.bootstrap_resamples > 0:
+        lo, hi = clustered_bootstrap_ci(
+            all_credits, cluster_ids=all_clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+        )
+        result["zorro_acc_ci95_lo"], result["zorro_acc_ci95_hi"] = round(lo, 6), round(hi, 6)
+    return result
+
+
+def _swap_ltswap_words(w1: str, ig1: int, g1: str, w2: str, ig2: int, g2: str) -> tuple[str, str]:
+    """Swap ``(w1, w2)`` between ``(g1, g2)`` matching ``egobabyvlm/evaluation/text/ltswap.py``."""
+    if 0 <= ig1 and ig1 + len(w1) <= len(g1) and 0 <= ig2 and ig2 + len(w2) <= len(g2):
+        if g1[ig1 : ig1 + len(w1)].lower() == w1.lower() and g2[ig2 : ig2 + len(w2)].lower() == w2.lower():
+            gg1 = g1[:ig1] + w2 + g1[ig1 + len(w1) :]
+            gg2 = g2[:ig2] + w1 + g2[ig2 + len(w2) :]
+            return (gg1[0].upper() + gg1[1:] if gg1 else gg1), (gg2[0].upper() + gg2[1:] if gg2 else gg2)
+
+    p1 = g1.split(" ")
+    p2 = g2.split(" ")
+    if not (0 <= ig1 < len(p1) and 0 <= ig2 < len(p2)):
+        raise IndexError("Swap index out of range")
+    p1[ig1], p2[ig2] = w2, w1
+    gg1 = " ".join(p1)
+    gg2 = " ".join(p2)
+    return (gg1[0].upper() + gg1[1:] if gg1 else gg1), (gg2[0].upper() + gg2[1:] if gg2 else gg2)
+
+
+def _parse_ltswap_line(line: str, task_type: str) -> dict[str, Any] | None:
+    fields = line.rstrip("\r\n").split("|")
+    try:
+        if task_type == "wordswap":
+            bin_val, rule, w1, _s1, _i1, g1, ig1, w2, _s2, _i2, g2, ig2 = fields
+            subtask = rule.split("_")[0].upper()
+        elif task_type == "visual":
+            bin_val, rule, w1, g1, ig1, w2, g2, ig2 = fields
+            if not ((w1.strip() in g1) and (w2.strip() in g2)):
+                return None
+            subtask = rule.split("_")[0].upper() or "VISUAL"
+        elif task_type == "inflswap":
+            bin_val, rule, w1, g1, ig1, w2, g2, ig2 = fields
+            subtask = rule.upper()
+        elif task_type == "agrswap":
+            bin_val, rule, w1, g1, ig1, w2, g2, ig2 = fields
+            if "SHORT" in rule or "DET" in rule:
+                subtask = "SHORT"
+            elif "LONG" in rule:
+                subtask = "LONG"
+            else:
+                subtask = rule.upper()
+        else:
+            return None
+
+        b_int = int(bin_val)
+        if not (0 <= b_int < LTSWAP_NUM_BINS):
+            return None
+        gg1, gg2 = _swap_ltswap_words(w1, int(ig1), g1, w2, int(ig2), g2)
+        return {"bin": b_int, "subtask": subtask, "g1": g1, "g2": g2, "gg1": gg1, "gg2": gg2}
+    except (ValueError, IndexError):
+        return None
+
+
+def _discover_ltswap_files(data_dir: Path, task_types: Sequence[str]) -> dict[str, list[Path]]:
+    base = data_dir / "babyview" if (data_dir / "babyview").is_dir() else data_dir
+    patterns = {
+        "wordswap": "wordswap_pairs.txt",
+        "agrswap": "agrswap_pairs.txt",
+        "inflswap": "inflswap_pairs.txt",
+        "visual": "vp_swap_*_pairs.txt",
+    }
+    found: dict[str, list[Path]] = {}
+    for tt in task_types:
+        pat = patterns.get(tt, f"{tt}_pairs.txt")
+        if "*" in pat:
+            matches = sorted(p for p in base.glob(pat) if p.is_file())
+            if matches:
+                found[tt] = matches
+        else:
+            cand = base / pat
+            if cand.is_file():
+                found[tt] = [cand]
+    return found
+
+
+@torch.no_grad()
+def evaluate_ltswap(
+    loaded: LoadedCheckpoint,
+    language: CausalLanguageEncoder,
+    tokenizer: Any,
+    data_dir: Path,
+    *,
+    config: LTSwapConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate LongTail-Swap (``wordswap``, ``agrswap``, ``inflswap``) & ``VP-Swap`` (``visual``)."""
+    cfg = config or LTSwapConfig()
+    root = Path(data_dir)
+    if not root.is_dir():
+        raise FileNotFoundError("LT-Swap data_dir not found")
+
+    files_by_task = _discover_ltswap_files(root, cfg.task_types)
+    if not files_by_task:
+        raise ValueError("No LT-Swap / VP-Swap *_pairs.txt files found in data_dir")
+
+    language.eval()
+    parsed_by_task: dict[str, list[dict[str, Any]]] = {}
+    all_sents: list[str] = []
+
+    for tt, paths in sorted(files_by_task.items()):
+        parsed_list: list[dict[str, Any]] = []
+        for p in paths:
+            for raw_line in p.read_text(encoding="utf-8").splitlines():
+                if not raw_line.strip():
+                    continue
+                item = _parse_ltswap_line(raw_line, tt)
+                if item is not None:
+                    parsed_list.append(item)
+                    if cfg.max_pairs_per_task is not None and len(parsed_list) >= cfg.max_pairs_per_task:
+                        break
+            if cfg.max_pairs_per_task is not None and len(parsed_list) >= cfg.max_pairs_per_task:
+                break
+        if parsed_list:
+            parsed_by_task[tt] = parsed_list
+            for it in parsed_list:
+                all_sents.extend([it["g1"], it["g2"], it["gg1"], it["gg2"]])
+
+    if not parsed_by_task:
+        raise ValueError("LT-Swap pair files contained 0 valid parsable trials")
+
+    ll_list = score_causal_lm_sentences(
+        language,
+        tokenizer,
+        all_sents,
+        max_seq_tokens=cfg.max_seq_tokens,
+        batch_size=cfg.batch_size,
+        device=loaded.device,
+        use_bf16=cfg.use_bf16,
+    )
+
+    cursor = 0
+    result: dict[str, Any] = {
+        "benchmark": "ltswap",
+        **loaded.metadata_fields(),
+        "chance": 0.5,
+    }
+    task_macro_accs: list[float] = []
+    total_pairs = 0
+
+    for tt, items in sorted(parsed_by_task.items()):
+        cell_credits: dict[tuple[int, str], list[float]] = defaultdict(list)
+        t_credits: list[float] = []
+        t_clusters: list[str] = []
+        bins_seen: set[int] = set()
+        subs_seen: set[str] = set()
+
+        for idx, it in enumerate(items):
+            ll_g1, ll_g2, ll_gg1, ll_gg2 = ll_list[cursor : cursor + 4]
+            cursor += 4
+            cred = choice_credit(ll_g1 + ll_g2, ll_gg1 + ll_gg2)
+            b_idx, sub = int(it["bin"]), str(it["subtask"])
+            cell_credits[(b_idx, sub)].append(cred)
+            bins_seen.add(b_idx)
+            subs_seen.add(sub)
+            t_credits.append(cred)
+            t_clusters.append(f"{tt}_b{b_idx}_{idx // 5}")
+
+        # Bin-then-subtask macro average (preserving true 0.0 accuracy cells when count > 0!).
+        bin_means: list[float] = []
+        for b_idx in sorted(bins_seen):
+            sub_vals = [
+                sum(cell_credits[(b_idx, sub)]) / float(len(cell_credits[(b_idx, sub)]))
+                for sub in sorted(subs_seen)
+                if cell_credits.get((b_idx, sub))
+            ]
+            if sub_vals:
+                bin_means.append(sum(sub_vals) / float(len(sub_vals)))
+
+        t_acc = sum(bin_means) / float(len(bin_means)) if bin_means else 0.0
+        key_name = "vp_swap_acc" if tt == "visual" else f"{tt}_acc"
+        result[key_name] = round(t_acc, 6)
+        result[f"{tt}_micro_acc"] = round(sum(t_credits) / float(len(t_credits)), 6)
+        result[f"{tt}_n_pairs"] = len(t_credits)
+        task_macro_accs.append(t_acc)
+        total_pairs += len(t_credits)
+
+        if cfg.bootstrap_resamples > 0:
+            lo, hi = clustered_bootstrap_ci(
+                t_credits, cluster_ids=t_clusters, n_resamples=cfg.bootstrap_resamples, seed=cfg.seed
+            )
+            result[f"{key_name}_ci95_lo"], result[f"{key_name}_ci95_hi"] = round(lo, 6), round(hi, 6)
+
+    result["n_tasks"] = len(task_macro_accs)
+    result["n_pairs"] = total_pairs
+    result["ltswap_macro_acc"] = round(sum(task_macro_accs) / float(len(task_macro_accs)), 6)
+    return result

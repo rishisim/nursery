@@ -258,3 +258,37 @@ def test_evaluate_point_tracking_multi_and_single_frame_end_to_end(tmp_path: Pat
     )
     with pytest.raises(ValueError, match="normalized point coordinates"):
         evaluate_point_tracking(loaded, [v_pix], config=cfg_t)
+
+
+def test_point_tracking_pair_in_context_and_aj_oa_metrics(tmp_path: Path) -> None:
+    ckpt = _tiny_vision_ckpt(tmp_path)
+    loaded = load_checkpoint(ckpt, device="cpu", vision_only=True)
+    rng = np.random.default_rng(21)
+    occ = np.zeros((4, 5), dtype=bool)
+    occ[0, 3] = True
+    occ[1, 2] = True
+    videos = [
+        PointTrackingVideo(
+            name=f"pair_ctx_seq_{i}",
+            frames=rng.integers(0, 256, size=(5, 48, 64, 3), dtype=np.uint8),
+            points=rng.uniform(0.1, 0.9, size=(4, 5, 2)).astype(np.float32),
+            occluded=occ.copy(),
+        )
+        for i in range(2)
+    ]
+    res = evaluate_point_tracking(
+        loaded,
+        videos,
+        config=PointTrackingConfig(
+            height=48,
+            width=64,
+            encoding_mode="pair_in_context",
+            feature_norm="layernorm",
+            occ_thresh=0.05,
+            bootstrap_resamples=50,
+            use_bf16=False,
+        ),
+    )
+    assert res["encoding_mode"] == "pair_in_context"
+    assert 0.0 <= res["average_jaccard"] <= 1.0
+    assert 0.0 <= res["occlusion_accuracy"] <= 1.0

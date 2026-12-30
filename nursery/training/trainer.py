@@ -498,10 +498,12 @@ class Trainer:
         os.chmod(tmp_opt, 0o600)
         os.replace(tmp_opt, ckpt_dir / "trainer_state.pt")
 
-        meta = {
+        meta: dict[str, Any] = {
             "step": self.step,
             "config": self.config.to_dict(),
         }
+        if self.norton is not None:
+            meta["norton"] = {"log_scale": float(self.norton.log_scale.detach().cpu().item())}
         tmp_meta = ckpt_dir / "meta.json.partial"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.chmod(tmp_meta, 0o600)

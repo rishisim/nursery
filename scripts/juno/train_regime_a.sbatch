@@ -23,6 +23,8 @@ export NUMEXPR_NUM_THREADS=1
 export RAYON_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
+export HF_HOME="${HF_HOME:-/work/${USER}/.cache/huggingface}"
+export TORCH_HOME="${TORCH_HOME:-/work/${USER}/.cache/torch}"
 
 STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/${USER}/stage0_regime_a}"
 if [[ -z "${REPO_DIR:-}" ]]; then

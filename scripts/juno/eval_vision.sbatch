@@ -13,11 +13,8 @@ set -euo pipefail
 # Canonical Regime A unplugged vision & world-model evaluation launcher (DMSP #15815).
 # Usage examples:
 #   CHECKPOINT=/work/$USER/nursery_runs/regime_a_stage1_10pct_v2/stage1_world_carving_real_imu_10pct_s0 \
-#   BABYVIEW_VAL=1 TAPVID_PATH=/scratch/juno/$USER/eval_benchmarks/tapvid_davis.pkl \
+#   BABYVIEW_VAL=1 BENCH_ROOT=/scratch/juno/$USER/eval_benchmarks \
 #   sbatch scripts/juno/eval_vision.sbatch
-#
-#   sbatch scripts/juno/eval_vision.sbatch --checkpoint /work/$USER/nursery_runs/.../arm_a \
-#       --checkpoint /work/$USER/nursery_runs/.../arm_b --include-random-baseline
 umask 077
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -27,6 +24,8 @@ export NUMEXPR_NUM_THREADS=1
 export RAYON_NUM_THREADS=1
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
+export HF_HOME="${HF_HOME:-/work/${USER}/.cache/huggingface}"
+export TORCH_HOME="${TORCH_HOME:-/work/${USER}/.cache/torch}"
 
 STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/${USER}/stage0_regime_a}"
 if [[ -z "${REPO_DIR:-}" ]]; then
@@ -61,6 +60,20 @@ else
     CONFIG_PATH="${REPO_DIR}/${CONFIG}"
 fi
 
+# Optional convenience: setting BENCH_ROOT auto-wires any staged benchmark present under it.
+if [[ -n "${BENCH_ROOT:-}" ]]; then
+    [[ -z "${TAPVID_PATH:-}" && -f "${BENCH_ROOT}/tapvid_davis/tapvid_davis.pkl" ]] && \
+        TAPVID_PATH="${BENCH_ROOT}/tapvid_davis/tapvid_davis.pkl"
+    [[ -z "${STEREO_DEPTH_PATH:-}" && -f "${BENCH_ROOT}/stereo_depth/stereo_depth/dataset.json" ]] && \
+        STEREO_DEPTH_PATH="${BENCH_ROOT}/stereo_depth/stereo_depth/dataset.json"
+    [[ -z "${SPELKE_PATH:-}" && -f "${BENCH_ROOT}/spelke_bench/spelke_bench.h5" ]] && \
+        SPELKE_PATH="${BENCH_ROOT}/spelke_bench/spelke_bench.h5"
+    [[ -z "${PHYSICS_DIR:-}" && -f "${BENCH_ROOT}/intuitive_physics/annotations.csv" ]] && \
+        PHYSICS_DIR="${BENCH_ROOT}/intuitive_physics"
+    [[ -z "${DENSE_DEPTH_MANIFEST:-}" && -f "${BENCH_ROOT}/nyuv2/manifest.jsonl" ]] && \
+        DENSE_DEPTH_MANIFEST="${BENCH_ROOT}/nyuv2/manifest.jsonl"
+fi
+
 CMD=(
     "${ENV_BIN}/python"
     "${REPO_DIR}/scripts/eval_vision.py"
@@ -85,8 +98,22 @@ fi
 if [[ "${INCLUDE_RANDOM_BASELINE:-0}" == "1" ]]; then
     CMD+=(--include-random-baseline)
 fi
+if [[ -n "${HF_BACKBONES:-}" ]]; then
+    IFS=',' read -r -a _HF_LIST <<< "${HF_BACKBONES}"
+    for _hf in "${_HF_LIST[@]}"; do
+        if [[ -n "${_hf}" ]]; then
+            CMD+=(--hf-backbone "${_hf}")
+        fi
+    done
+fi
+if [[ "${HF_LOCAL_FILES_ONLY:-0}" == "1" ]]; then
+    CMD+=(--hf-local-files-only)
+fi
 if [[ "${BABYVIEW_VAL:-0}" == "1" ]]; then
     CMD+=(--babyview-staging-root "${STAGING_ROOT}")
+fi
+if [[ -n "${BABYVIEW_PREFIX_TIER:-}" ]]; then
+    CMD+=(--babyview-prefix-tier "${BABYVIEW_PREFIX_TIER}")
 fi
 if [[ -n "${VAL_CONTROL_ARM:-}" ]]; then
     CMD+=(--val-control-arm "${VAL_CONTROL_ARM}")
@@ -94,11 +121,23 @@ fi
 if [[ -n "${TAPVID_PATH:-}" ]]; then
     CMD+=(--tapvid-path "${TAPVID_PATH}")
 fi
+if [[ -n "${TRACKING_ENCODING_MODE:-}" ]]; then
+    CMD+=(--tracking-encoding-mode "${TRACKING_ENCODING_MODE}")
+fi
 if [[ -n "${DENSE_DEPTH_MANIFEST:-}" ]]; then
     CMD+=(--dense-depth-manifest "${DENSE_DEPTH_MANIFEST}")
 fi
 if [[ -n "${REL_DEPTH_MANIFEST:-}" ]]; then
     CMD+=(--rel-depth-manifest "${REL_DEPTH_MANIFEST}")
+fi
+if [[ -n "${STEREO_DEPTH_PATH:-}" ]]; then
+    CMD+=(--stereo-depth-path "${STEREO_DEPTH_PATH}")
+fi
+if [[ -n "${SPELKE_PATH:-}" ]]; then
+    CMD+=(--spelke-path "${SPELKE_PATH}")
+fi
+if [[ -n "${PHYSICS_DIR:-}" ]]; then
+    CMD+=(--physics-dir "${PHYSICS_DIR}")
 fi
 if [[ -n "${SEED:-}" ]]; then
     CMD+=(--seed "${SEED}")

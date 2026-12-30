@@ -11,7 +11,7 @@ import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
 import numpy as np
 import torch
@@ -20,13 +20,16 @@ from PIL import Image
 from torch import Tensor
 
 from nursery.eval.checkpoints import (
+    FeatureNorm,
     FeatureSpace,
     LoadedCheckpoint,
     extract_image_patch_features,
+    extract_pair_in_context_features,
     preprocess_rgb_frames,
 )
 from nursery.eval.probes import (
     RidgeAccumulator,
+    choice_credit,
     clustered_bootstrap_ci,
     load_rgb_image,
     read_manifest_records,
@@ -37,6 +40,8 @@ from nursery.eval.probes import (
 )
 
 DEFAULT_RIDGE_LAMBDAS: tuple[float, ...] = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0)
+StereoEncodingMode = Literal["pair_in_context", "single_frame"]
+StereoReadoutMode = Literal["soft_argmax_local", "argmax"]
 _SampleT = TypeVar("_SampleT")
 
 
@@ -47,6 +52,8 @@ class DenseDepthConfig:
     height: int = 192
     width: int = 256
     feature_space: FeatureSpace = "h"
+    feature_layer: int = -1
+    feature_norm: FeatureNorm = "none"
     concat_global: bool = True
     min_depth: float = 0.1
     max_depth: float = 10.0
@@ -62,14 +69,38 @@ class DenseDepthConfig:
 
 @dataclass(frozen=True)
 class RelativeDepthConfig:
-    """Configuration for frozen-backbone pairwise relative depth probe (e.g. UniQA-3D)."""
+    """Configuration for frozen-backbone pairwise relative depth probe (e.g. DIW / monocular pairs)."""
 
     height: int = 192
     width: int = 256
     feature_space: FeatureSpace = "h"
+    feature_layer: int = -1
+    feature_norm: FeatureNorm = "none"
     ridge_lambdas: tuple[float, ...] = DEFAULT_RIDGE_LAMBDAS
     val_fraction: float = 0.15
     batch_size: int = 32
+    bootstrap_resamples: int = 1000
+    seed: int = 0
+    use_bf16: bool = True
+
+
+@dataclass(frozen=True)
+class StereoDepthConfig:
+    """Configuration for zero-shot UniQA-3D / BabyZWM stereo-disparity relative depth."""
+
+    height: int = 256
+    width: int = 256
+    encoding_mode: StereoEncodingMode = "pair_in_context"
+    feature_space: FeatureSpace = "h"
+    feature_layer: int = -1
+    feature_norm: FeatureNorm = "layernorm"
+    readout: StereoReadoutMode = "soft_argmax_local"
+    local_radius: int = 1
+    temperature: float = 0.05
+    zoom_iters: int = 2
+    zoom_factor: float = 0.5
+    batch_size: int = 32
+    max_pairs: int | None = None
     bootstrap_resamples: int = 1000
     seed: int = 0
     use_bf16: bool = True
@@ -252,7 +283,13 @@ def _extract_features_for_samples(
         )
         chunks.append(
             extract_image_patch_features(
-                loaded.vision, batch, feature_space=cfg.feature_space, batch_size=step, use_bf16=cfg.use_bf16
+                loaded.vision,
+                batch,
+                feature_space=cfg.feature_space,
+                feature_layer=cfg.feature_layer,
+                feature_norm=cfg.feature_norm,
+                batch_size=step,
+                use_bf16=cfg.use_bf16,
             )
         )
     return torch.cat(chunks, dim=0)
@@ -535,4 +572,345 @@ def evaluate_relative_depth_probe(
         )
         result["rel_depth_acc_ci95_lo"], result["rel_depth_acc_ci95_hi"] = round(mi_lo, 6), round(mi_hi, 6)
         result["rel_depth_acc_macro_ci95_lo"], result["rel_depth_acc_macro_ci95_hi"] = round(ma_lo, 6), round(ma_hi, 6)
+    return result
+
+
+@dataclass(frozen=True)
+class StereoDepthPair:
+    """Single binocular stereo pair with two ground-truth depth points (UniQA-3D / BabyZWM)."""
+
+    pair_id: str
+    dataset_name: str
+    query_rgb: np.ndarray  # (H, W, 3) uint8
+    target_rgb: np.ndarray  # (H, W, 3) uint8
+    point0_xy: tuple[float, float]  # normalized [0, 1] (x, y)
+    point1_xy: tuple[float, float]  # normalized [0, 1] (x, y)
+    depth0: float
+    depth1: float
+
+
+def load_stereo_depth_dataset(
+    path: Path,
+    *,
+    frames_root: Path | None = None,
+    max_pairs: int | None = None,
+) -> list[StereoDepthPair]:
+    """Load official BabyZWM / UniQA-3D ``stereo_depth/dataset.json`` + stereo PNG frames."""
+    if max_pairs is not None and max_pairs <= 0:
+        raise ValueError(f"max_pairs must be > 0, got {max_pairs}")
+    src = Path(path)
+    if src.is_dir():
+        candidates = [src / "stereo_depth" / "dataset.json", src / "dataset.json"]
+        json_path = next((p for p in candidates if p.is_file()), None)
+        if json_path is None:
+            raise FileNotFoundError("stereo_depth dataset.json not found")
+    else:
+        if not src.is_file():
+            raise FileNotFoundError("stereo_depth dataset.json not found")
+        json_path = src
+
+    f_root = Path(frames_root) if frames_root is not None else (json_path.parent / "frames")
+    entries = read_manifest_records(json_path)
+    by_uid = {str(e["uid"]): e for e in entries if "uid" in e}
+
+    img_cache: dict[str, np.ndarray] = {}
+
+    def _get_img(rel_path: str) -> np.ndarray:
+        if rel_path not in img_cache:
+            img_cache[rel_path] = load_rgb_image(resolve_manifest_path(f_root, rel_path))
+        return img_cache[rel_path]
+
+    pairs: list[StereoDepthPair] = []
+    for uid0 in sorted(by_uid):
+        if not uid0.endswith("_point0"):
+            continue
+        base_id = uid0[: -len("_point0")]
+        uid1 = f"{base_id}_point1"
+        if uid1 not in by_uid:
+            continue
+        e0, e1 = by_uid[uid0], by_uid[uid1]
+        ds_name = str(e0.get("dataset_name", "stereo"))
+        if str(e1.get("dataset_name", "stereo")) != ds_name:
+            raise ValueError("Mismatched dataset_name between _point0 and _point1")
+        q_rgb = _get_img(str(e0["query_frame_file"]))
+        t_rgb = _get_img(str(e0["target_frame_file"]))
+        pairs.append(
+            StereoDepthPair(
+                pair_id=base_id,
+                dataset_name=ds_name,
+                query_rgb=q_rgb,
+                target_rgb=t_rgb,
+                point0_xy=(float(e0["query_x_raster"]), float(e0["query_y_raster"])),
+                point1_xy=(float(e1["query_x_raster"]), float(e1["query_y_raster"])),
+                depth0=float(e0["depth"]),
+                depth1=float(e1["depth"]),
+            )
+        )
+        if max_pairs is not None and len(pairs) >= max_pairs:
+            break
+
+    if not pairs:
+        raise ValueError("No valid (_point0, _point1) pairs found in stereo_depth dataset")
+    return pairs
+
+
+def _match_single_query(
+    q_feat: Tensor,
+    t_feat: Tensor,
+    q_xy: tuple[float, float],
+    *,
+    readout: StereoReadoutMode,
+    local_radius: int,
+    temperature: float,
+) -> tuple[float, float]:
+    coords = torch.tensor([[q_xy[0], q_xy[1]]], dtype=torch.float32)
+    q_desc = sample_feature_grid(q_feat, coords)  # (1, D)
+    h_p, w_p, _ = t_feat.shape
+    q_norm = F.normalize(q_desc.float(), dim=-1, eps=1e-8)
+    t_norm = F.normalize(t_feat.float(), dim=-1, eps=1e-8)
+    sim = torch.einsum("nd,hwd->nhw", q_norm, t_norm)[0]  # (H_p, W_p)
+
+    flat_idx = int(sim.reshape(-1).argmax().item())
+    peak_r, peak_c = divmod(flat_idx, w_p)
+    if readout == "argmax" or local_radius <= 0:
+        return (peak_c + 0.5) / float(w_p), (peak_r + 0.5) / float(h_p)
+
+    r_lo = max(0, peak_r - local_radius)
+    r_hi = min(h_p - 1, peak_r + local_radius)
+    c_lo = max(0, peak_c - local_radius)
+    c_hi = min(w_p - 1, peak_c + local_radius)
+    sub = sim[r_lo : r_hi + 1, c_lo : c_hi + 1].reshape(-1)
+    weights = torch.softmax(sub / float(temperature), dim=0)
+    rr, cc = torch.meshgrid(
+        torch.arange(r_lo, r_hi + 1, dtype=torch.float32),
+        torch.arange(c_lo, c_hi + 1, dtype=torch.float32),
+        indexing="ij",
+    )
+    px = float((weights * ((cc.reshape(-1) + 0.5) / float(w_p))).sum().item())
+    py = float((weights * ((rr.reshape(-1) + 0.5) / float(h_p))).sum().item())
+    return px, py
+
+
+def _crop_normalized_window(
+    rgb: np.ndarray,
+    center_xy: tuple[float, float],
+    span: float,
+) -> tuple[np.ndarray, tuple[float, float, float, float]]:
+    """Crop a clamped normalized square window of width ``span`` in ``(0, 1]`` around ``center_xy``."""
+    h, w, _ = rgb.shape
+    span_c = min(1.0, max(4.0 / float(min(h, w)), float(span)))
+    half = 0.5 * span_c
+    cx = min(max(float(center_xy[0]), half), 1.0 - half)
+    cy = min(max(float(center_xy[1]), half), 1.0 - half)
+
+    x0_px = max(0, min(w - 2, round((cx - half) * w)))
+    x1_px = max(x0_px + 2, min(w, round((cx + half) * w)))
+    y0_px = max(0, min(h - 2, round((cy - half) * h)))
+    y1_px = max(y0_px + 2, min(h, round((cy + half) * h)))
+
+    crop = np.ascontiguousarray(rgb[y0_px:y1_px, x0_px:x1_px])
+    box_norm = (x0_px / float(w), y0_px / float(h), x1_px / float(w), y1_px / float(h))
+    return crop, box_norm
+
+
+def _encode_stereo_crops(
+    loaded: LoadedCheckpoint,
+    q_rgbs: Sequence[np.ndarray],
+    t_rgbs: Sequence[np.ndarray],
+    cfg: StereoDepthConfig,
+) -> tuple[Tensor, Tensor]:
+    q_t = torch.stack(
+        [
+            preprocess_rgb_frames(rgb, height=cfg.height, width=cfg.width, patch_size=loaded.patch_size)[0]
+            for rgb in q_rgbs
+        ],
+        dim=0,
+    )
+    t_t = torch.stack(
+        [
+            preprocess_rgb_frames(rgb, height=cfg.height, width=cfg.width, patch_size=loaded.patch_size)[0]
+            for rgb in t_rgbs
+        ],
+        dim=0,
+    )
+    if cfg.encoding_mode == "pair_in_context":
+        return extract_pair_in_context_features(
+            loaded.vision,
+            q_t,
+            t_t,
+            feature_space=cfg.feature_space,
+            feature_layer=cfg.feature_layer,
+            feature_norm=cfg.feature_norm,
+            batch_size=cfg.batch_size,
+            use_bf16=cfg.use_bf16,
+        )
+    if cfg.encoding_mode == "single_frame":
+        qf = extract_image_patch_features(
+            loaded.vision,
+            q_t,
+            feature_space=cfg.feature_space,
+            feature_layer=cfg.feature_layer,
+            feature_norm=cfg.feature_norm,
+            batch_size=cfg.batch_size,
+            use_bf16=cfg.use_bf16,
+        )
+        tf = extract_image_patch_features(
+            loaded.vision,
+            t_t,
+            feature_space=cfg.feature_space,
+            feature_layer=cfg.feature_layer,
+            feature_norm=cfg.feature_norm,
+            batch_size=cfg.batch_size,
+            use_bf16=cfg.use_bf16,
+        )
+        return qf, tf
+    raise ValueError(f"Unsupported stereo encoding_mode={cfg.encoding_mode!r}")
+
+
+@torch.no_grad()
+def evaluate_stereo_depth(
+    loaded: LoadedCheckpoint,
+    pairs: Sequence[StereoDepthPair],
+    *,
+    config: StereoDepthConfig | None = None,
+) -> dict[str, Any]:
+    """Evaluate zero-shot UniQA-3D / BabyZWM binocular stereo relative depth ordering."""
+    if not pairs:
+        raise ValueError("evaluate_stereo_depth requires non-empty pairs")
+    cfg = config or StereoDepthConfig()
+    if cfg.zoom_iters < 0:
+        raise ValueError(f"zoom_iters must be >= 0, got {cfg.zoom_iters}")
+    if not (0.0 < cfg.zoom_factor < 1.0):
+        raise ValueError(f"zoom_factor must be in (0, 1), got {cfg.zoom_factor}")
+    if cfg.temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {cfg.temperature}")
+
+    selected = list(pairs[: cfg.max_pairs]) if cfg.max_pairs is not None else list(pairs)
+    loaded.vision.eval()
+
+    # Pass 0: batch-extract full-image stereo features across all pairs.
+    q_feats0, t_feats0 = _encode_stereo_crops(
+        loaded,
+        [p.query_rgb for p in selected],
+        [p.target_rgb for p in selected],
+        cfg,
+    )
+    preds0: list[tuple[float, float]] = []
+    preds1: list[tuple[float, float]] = []
+    for i, p in enumerate(selected):
+        preds0.append(
+            _match_single_query(
+                q_feats0[i],
+                t_feats0[i],
+                p.point0_xy,
+                readout=cfg.readout,
+                local_radius=cfg.local_radius,
+                temperature=cfg.temperature,
+            )
+        )
+        preds1.append(
+            _match_single_query(
+                q_feats0[i],
+                t_feats0[i],
+                p.point1_xy,
+                readout=cfg.readout,
+                local_radius=cfg.local_radius,
+                temperature=cfg.temperature,
+            )
+        )
+
+    # Optional batched zoom refinement passes for sub-patch stereo disparity precision.
+    for z_idx in range(cfg.zoom_iters):
+        span = float(cfg.zoom_factor ** (z_idx + 1))
+        q_crops: list[np.ndarray] = []
+        t_crops: list[np.ndarray] = []
+        q_locs: list[tuple[float, float]] = []
+        t_boxes: list[tuple[float, float, float, float]] = []
+
+        for i, p in enumerate(selected):
+            for q_xy, cur_pred in ((p.point0_xy, preds0[i]), (p.point1_xy, preds1[i])):
+                qc, (qx0, qy0, qx1, qy1) = _crop_normalized_window(p.query_rgb, q_xy, span)
+                tc, tbox = _crop_normalized_window(p.target_rgb, cur_pred, span)
+                q_loc = (
+                    (q_xy[0] - qx0) / max(qx1 - qx0, 1e-8),
+                    (q_xy[1] - qy0) / max(qy1 - qy0, 1e-8),
+                )
+                q_crops.append(qc)
+                t_crops.append(tc)
+                q_locs.append(q_loc)
+                t_boxes.append(tbox)
+
+        qz_f, tz_f = _encode_stereo_crops(loaded, q_crops, t_crops, cfg)
+        for i in range(len(selected)):
+            for pt_j, target_list in ((0, preds0), (1, preds1)):
+                k = 2 * i + pt_j
+                px_loc, py_loc = _match_single_query(
+                    qz_f[k],
+                    tz_f[k],
+                    q_locs[k],
+                    readout=cfg.readout,
+                    local_radius=cfg.local_radius,
+                    temperature=cfg.temperature,
+                )
+                tx0, ty0, tx1, ty1 = t_boxes[k]
+                target_list[i] = (tx0 + px_loc * (tx1 - tx0), ty0 + py_loc * (ty1 - ty0))
+
+    credits: list[float] = []
+    ratios: list[float] = []
+    cluster_ids: list[str] = []
+    by_subset: dict[str, list[float]] = {}
+
+    for i, p in enumerate(selected):
+        og_h, og_w = p.query_rgb.shape[:2]
+        epe0 = math.hypot((preds0[i][0] - p.point0_xy[0]) * og_w, (preds0[i][1] - p.point0_xy[1]) * og_h)
+        epe1 = math.hypot((preds1[i][0] - p.point1_xy[0]) * og_w, (preds1[i][1] - p.point1_xy[1]) * og_h)
+
+        # Closer object (smaller depth) has larger binocular stereo disparity (larger EPE).
+        if abs(p.depth0 - p.depth1) <= 1e-8:
+            cred = 0.5
+        elif p.depth0 < p.depth1:
+            cred = choice_credit(epe0, epe1)
+        else:
+            cred = choice_credit(epe1, epe0)
+
+        if epe0 > 0.0 and epe1 > 0.0 and p.depth0 > 0.0 and p.depth1 > 0.0:
+            pred_d1 = p.depth0 * (epe0 / epe1)
+            ratio = min(pred_d1, p.depth1) / max(pred_d1, p.depth1) if pred_d1 > 0.0 else 0.0
+        else:
+            ratio = 0.0
+
+        credits.append(cred)
+        ratios.append(ratio)
+        cluster_ids.append(p.pair_id)
+        by_subset.setdefault(p.dataset_name, []).append(cred)
+
+    overall_acc = sum(credits) / float(len(credits))
+    result: dict[str, Any] = {
+        "benchmark": "stereo_depth",
+        **loaded.metadata_fields(),
+        "encoding_mode": cfg.encoding_mode,
+        "feature_layer": cfg.feature_layer,
+        "feature_norm": cfg.feature_norm,
+        "readout": cfg.readout,
+        "zoom_iters": cfg.zoom_iters,
+        "height": cfg.height,
+        "width": cfg.width,
+        "n_pairs": len(credits),
+        "stereo_depth_acc": round(overall_acc, 6),
+        "stereo_ratio_mean": round(sum(ratios) / float(len(ratios)), 6),
+        "chance": 0.5,
+    }
+    for sub_name, sub_vals in sorted(by_subset.items()):
+        result[f"{sub_name}_acc"] = round(sum(sub_vals) / float(len(sub_vals)), 6)
+        result[f"{sub_name}_n"] = len(sub_vals)
+
+    if cfg.bootstrap_resamples > 0:
+        lo, hi = clustered_bootstrap_ci(
+            credits,
+            cluster_ids=cluster_ids,
+            n_resamples=cfg.bootstrap_resamples,
+            seed=cfg.seed,
+        )
+        result["stereo_depth_acc_ci95_lo"] = round(lo, 6)
+        result["stereo_depth_acc_ci95_hi"] = round(hi, 6)
     return result

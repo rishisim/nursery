@@ -174,11 +174,17 @@ def test_eval_suite_strict_one_way_imports_and_zero_forbidden_deps() -> None:
         "validation": 1,
         "point_tracking": 1,
         "depth": 1,
+        "segmentation": 1,
+        "physics": 1,
+        "grounding": 1,
         "runner": 2,
         "__init__": 3,
     }
     eval_dir = REPO_ROOT / "nursery" / "eval"
-    targets = list(sorted(eval_dir.glob("*.py"))) + [REPO_ROOT / "scripts" / "eval_vision.py"]
+    targets = list(sorted(eval_dir.glob("*.py"))) + [
+        REPO_ROOT / "scripts" / "eval_vision.py",
+        REPO_ROOT / "scripts" / "eval_language.py",
+    ]
 
     for py_file in targets:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
@@ -206,3 +212,118 @@ def test_spearman_and_ridge_accumulator_basics() -> None:
     )
     acc = RidgeAccumulator(2)
     assert acc.count == 0
+
+
+def test_canonical_language_yaml_and_pure_numpy_hungarian_and_cc() -> None:
+    import itertools
+
+    from nursery.eval.probes import (
+        choice_credit,
+        connected_component_at_seed,
+        linear_sum_assignment_min,
+    )
+
+    lang_cfg = load_eval_config(REPO_ROOT / "configs" / "eval" / "language.yaml")
+    assert lang_cfg.runtime.out_dir == "outputs/eval/language"
+    assert lang_cfg.grounding.styles == ("realistic", "cartoon")
+
+    assert choice_credit(0.8, 0.2) == 1.0
+    assert choice_credit(0.2, 0.8) == 0.0
+    assert choice_credit(0.5, 0.5) == 0.5
+    assert choice_credit(float("nan"), 0.5) == 0.5
+
+    # 4-connected component at seed vs diagonal (must NOT bridge diagonal!).
+    mask = np.array(
+        [
+            [True, True, False, False],
+            [True, False, True, True],
+            [False, False, True, True],
+            [False, False, True, False],
+        ],
+        dtype=bool,
+    )
+    # Seed at (0, 0) extracts size-3 top-left CC without crossing diagonal to (1, 2).
+    cc_seed = connected_component_at_seed(mask, 0, 0)
+    assert int(cc_seed.sum()) == 3
+    assert bool(cc_seed[0, 0]) and bool(cc_seed[0, 1]) and bool(cc_seed[1, 0])
+    assert not bool(cc_seed[1, 2])
+
+    # Seed on False pixel (0, 3) falls back to LARGEST CC (size-5 bottom-right CC).
+    cc_fallback = connected_component_at_seed(mask, 0, 3)
+    assert int(cc_fallback.sum()) == 5 and bool(cc_fallback[2, 2])
+
+    # Empty mask -> all-False without error.
+    assert int(connected_component_at_seed(np.zeros((3, 3), dtype=bool), 1, 1).sum()) == 0
+
+    # Kuhn-Munkres checked against exact brute-force permutation oracle across square, wide, tall, tied, negative.
+    rng = np.random.default_rng(123)
+    for n_rows, n_cols in [(0, 3), (3, 0), (4, 4), (3, 5), (5, 3), (5, 5)]:
+        for trial in range(8):
+            if trial == 0 and n_rows > 0 and n_cols > 0:
+                cost = rng.integers(-3, 4, size=(n_rows, n_cols)).astype(np.float64)  # heavy ties & negatives
+            else:
+                cost = rng.normal(size=(n_rows, n_cols))
+            r_idx, c_idx = linear_sum_assignment_min(cost)
+            k = min(n_rows, n_cols)
+            assert len(r_idx) == k and len(c_idx) == k
+            if k == 0:
+                continue
+            got_cost = float(cost[r_idx, c_idx].sum())
+            if n_rows <= n_cols:
+                best = min(
+                    sum(float(cost[r, perm[r]]) for r in range(n_rows))
+                    for perm in itertools.permutations(range(n_cols), n_rows)
+                )
+            else:
+                best = min(
+                    sum(float(cost[perm[c], c]) for c in range(n_cols))
+                    for perm in itertools.permutations(range(n_rows), n_cols)
+                )
+            assert got_cost == pytest.approx(best, abs=1e-9)
+
+
+def test_prepare_eval_benchmarks_matlab_v5_parser_and_zorro_converter(tmp_path: Path) -> None:
+    import importlib.util
+    import json
+    import struct
+    import zlib
+
+    script_path = REPO_ROOT / "scripts" / "prepare_eval_benchmarks.py"
+    spec = importlib.util.spec_from_file_location("prep_bench", script_path)
+    assert spec is not None and spec.loader is not None
+    prep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(prep)
+
+    def _pack_elem(dtype_code: int, payload: bytes) -> bytes:
+        pad = (8 - (len(payload) % 8)) % 8
+        return struct.pack("<II", dtype_code, len(payload)) + payload + (b"\x00" * pad)
+
+    def _pack_matrix(name: str, values: list[int]) -> bytes:
+        e0 = _pack_elem(6, struct.pack("<II", 6, 0))  # array flags
+        e1 = _pack_elem(5, struct.pack("<ii", 1, len(values)))  # dims
+        e2 = _pack_elem(1, name.encode("ascii"))  # name
+        e3 = _pack_elem(5, struct.pack(f"<{len(values)}i", *values))  # int32 data
+        body = e0 + e1 + e2 + e3
+        raw_mat = struct.pack("<II", 14, len(body)) + body
+        comp = zlib.compress(raw_mat)
+        return struct.pack("<II", 15, len(comp)) + comp
+
+    header = b"MATLAB 5.0 MAT-file".ljust(128, b" ")
+    blob = header + _pack_matrix("trainNdxs", [1, 3, 5]) + _pack_matrix("testNdxs", [2, 4])
+    parsed = prep.parse_matlab_v5_int_vectors(blob)
+    assert parsed["trainNdxs"].tolist() == [1, 3, 5]
+    assert parsed["testNdxs"].tolist() == [2, 4]
+
+    # Zorro raw sentences converter: alternating (bad, good) lines -> explicit sentence_good / sentence_bad JSONL.
+    raw_dir = tmp_path / "zorro_raw"
+    raw_dir.mkdir()
+    (raw_dir / "agreement_subject_verb-in_animacy.txt").write_text(
+        "the dogs runs .\nthe dogs run .\n",
+        encoding="utf-8",
+    )
+    out_z = tmp_path / "zorro_out"
+    counts = prep.convert_zorro_sentences_dir(raw_dir, out_z)
+    assert counts == {"subject_verb_agreement": 1}
+    rec = json.loads((out_z / "subject_verb_agreement.json").read_text(encoding="utf-8").strip())
+    assert rec["sentence_good"] == "the dogs run."
+    assert rec["sentence_bad"] == "the dogs runs."

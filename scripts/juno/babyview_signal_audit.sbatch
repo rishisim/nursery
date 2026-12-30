@@ -4,21 +4,29 @@
 #SBATCH -c 8
 #SBATCH --mem=32G
 #SBATCH -t 08:00:00
-#SBATCH -o /scratch/juno/dal503972/stage0_regime_a/logs/signal-audit-%j.out
-#SBATCH -e /scratch/juno/dal503972/stage0_regime_a/logs/signal-audit-%j.err
+#SBATCH -o /scratch/juno/%u/stage0_regime_a/logs/signal-audit-%j.out
+#SBATCH -e /scratch/juno/%u/stage0_regime_a/logs/signal-audit-%j.err
 set -euo pipefail
 
 # BabyView 75-hour slice download + compact transcode + raw signal audit (zero model training).
-# Runs entirely on a Juno compute node inside owner-private /scratch/juno/dal503972/stage0_regime_a/.
+# Runs entirely on a Juno compute node inside owner-private /scratch/juno/${USER}/stage0_regime_a/.
 umask 077
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
-REPO_DIR="${REPO_DIR:-/scratch/juno/dal503972/stage0_regime_a/repo}"
-STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/dal503972/stage0_regime_a}"
-SECRETS_DIR="${SECRETS_DIR:-/home/dal503972/.secrets}"
-PY="${PY:-/work/dal503972/embodied_phase3/envs/oscar/bin/python}"
+STAGING_ROOT="${STAGING_ROOT:-/scratch/juno/${USER}/stage0_regime_a}"
+if [[ -z "${REPO_DIR:-}" ]]; then
+    if [[ -n "${SLURM_SUBMIT_DIR:-}" && -d "${SLURM_SUBMIT_DIR}/nursery" ]]; then
+        REPO_DIR="${SLURM_SUBMIT_DIR}"
+    elif [[ -d "/work/${USER}/nursery_v1" ]]; then
+        REPO_DIR="/work/${USER}/nursery_v1"
+    else
+        REPO_DIR="${STAGING_ROOT}/repo"
+    fi
+fi
+SECRETS_DIR="${SECRETS_DIR:-/home/${USER}/.secrets}"
+PY="${PY:-/work/${USER}/embodied_phase3/envs/oscar/bin/python}"
 WORKERS="${SLURM_CPUS_PER_TASK:-8}"
 DL_WORKERS="${DL_WORKERS:-4}"
 

@@ -158,11 +158,17 @@ class CausalVideoEncoder(nn.Module):
         pos_h: Tensor,
         pos_w: Tensor,
         attn_mask: Tensor | None,
+        *,
+        layer: int = -1,
     ) -> Tensor:
+        n_blocks = len(self.blocks)
+        if layer < -1 or layer >= n_blocks:
+            raise ValueError(f"layer must be -1 or in [0, {n_blocks - 1}], got {layer}")
+        target_idx = n_blocks - 1 if layer < 0 else layer
         rope = self.rope_3d(pos_t, pos_h, pos_w)
         x = tokens
         use_ckpt = self.training and self.config.grad_checkpointing and x.requires_grad
-        for blk in self.blocks:
+        for idx, blk in enumerate(self.blocks):
             if use_ckpt:
                 x = grad_checkpoint(
                     lambda inp, b=blk: b(inp, rope=rope, attn_mask=attn_mask),
@@ -171,9 +177,11 @@ class CausalVideoEncoder(nn.Module):
                 )
             else:
                 x = blk(x, rope=rope, attn_mask=attn_mask)
-        return self.final_norm(x)
+            if idx == target_idx:
+                break
+        return self.final_norm(x) if layer < 0 else x
 
-    def encode_dense(self, frames: Tensor) -> dict[str, Tensor]:
+    def encode_dense(self, frames: Tensor, *, layer: int = -1) -> dict[str, Tensor]:
         """Run leak-free dense block-causal pass over all ``K`` frames.
 
         Returns:
@@ -189,7 +197,7 @@ class CausalVideoEncoder(nn.Module):
         pos_t, pos_h, pos_w = build_grid_coords(num_frames, grid_h, grid_w, device=frames.device)
         attn_mask = None if num_frames == 1 else build_block_causal_mask(pos_t)
 
-        h_flat = self._run_blocks(tokens, pos_t, pos_h, pos_w, attn_mask)
+        h_flat = self._run_blocks(tokens, pos_t, pos_h, pos_w, attn_mask, layer=layer)
         h = h_flat.reshape(bsz, num_frames, num_patches, dim)
         z = self.projector(h)
         pooled = h.mean(dim=(1, 2))
@@ -255,11 +263,11 @@ class CausalVideoEncoder(nn.Module):
             "grid_hw": torch.tensor([grid_h, grid_w], device=frames.device, dtype=torch.long),
         }
 
-    def encode_image_zero_shot(self, images: Tensor) -> dict[str, Tensor]:
+    def encode_image_zero_shot(self, images: Tensor, *, layer: int = -1) -> dict[str, Tensor]:
         """Unplugged single-image encoding (``(B, 3, H, W)`` -> ``K=1``) for square/portrait evals."""
         if images.ndim != 4:
             raise ValueError(f"Expected 4D images (B, C, H, W), got {tuple(images.shape)}")
-        out = self.encode_dense(images.unsqueeze(1))
+        out = self.encode_dense(images.unsqueeze(1), layer=layer)
         return {
             "h": out["h"][:, 0],
             "z": out["z"][:, 0],

@@ -16,7 +16,12 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+
+try:
+    from tokenizers import trainers
+except ImportError:  # pragma: no cover - tokenizers >= 1.0
+    import tokenizers.trainers as trainers  # type: ignore[no-redef]
 
 from nursery.data.babyview_transcripts import WORD_RE
 

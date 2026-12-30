@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import re
+from collections import deque
 from collections.abc import Hashable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -41,6 +43,147 @@ def sanitize_error_summary(exc: Exception) -> str:
     if len(msg) > 160:
         msg = msg[:157] + "..."
     return f"{cls_name}: {msg}"
+
+
+def choice_credit(score_pos: float, score_neg: float, *, atol: float = 1e-8) -> float:
+    """Return 1.0 if ``score_pos > score_neg + atol``, 0.5 on exact/near tie or NaN, else 0.0."""
+    diff = float(score_pos) - float(score_neg)
+    if not math.isfinite(diff) or abs(diff) <= atol:
+        return 0.5
+    return 1.0 if diff > 0.0 else 0.0
+
+
+def apply_feature_norm(
+    feats: Tensor,
+    feature_norm: Literal["none", "layernorm"] = "none",
+) -> Tensor:
+    """Apply optional parameter-free ``LayerNorm`` across the last dimension in fp32."""
+    if feature_norm == "none":
+        return feats.float()
+    if feature_norm == "layernorm":
+        f32 = feats.float()
+        return F.layer_norm(f32, (f32.shape[-1],))
+    raise ValueError(f"feature_norm must be 'none' or 'layernorm', got {feature_norm!r}")
+
+
+def connected_component_at_seed(mask_hw: np.ndarray, seed_row: int, seed_col: int) -> np.ndarray:
+    """Return 4-connected binary component containing ``(seed_row, seed_col)`` (or largest CC if seed is 0).
+
+    Matches ``scipy.ndimage.label(mask_grid)`` default 2D 4-connectivity + fallback rule
+    in ``ZWM/zwm/eval/segments/feature_nn.py`` with zero ``scipy`` dependency.
+    """
+    binary = np.asarray(mask_hw, dtype=bool)
+    if binary.ndim != 2:
+        raise ValueError(f"Expected 2D binary mask, got {binary.shape}")
+    h, w = binary.shape
+    if h == 0 or w == 0 or not binary.any():
+        return np.zeros((h, w), dtype=np.uint8)
+
+    sr = min(max(int(seed_row), 0), h - 1)
+    sc = min(max(int(seed_col), 0), w - 1)
+
+    labels = np.zeros((h, w), dtype=np.int32)
+    comp_sizes: list[int] = []
+    comp_id = 0
+    for r0 in range(h):
+        for c0 in range(w):
+            if not binary[r0, c0] or labels[r0, c0] != 0:
+                continue
+            comp_id += 1
+            labels[r0, c0] = comp_id
+            q: deque[tuple[int, int]] = deque([(r0, c0)])
+            size = 0
+            while q:
+                r, c = q.popleft()
+                size += 1
+                if r > 0 and binary[r - 1, c] and labels[r - 1, c] == 0:
+                    labels[r - 1, c] = comp_id
+                    q.append((r - 1, c))
+                if r + 1 < h and binary[r + 1, c] and labels[r + 1, c] == 0:
+                    labels[r + 1, c] = comp_id
+                    q.append((r + 1, c))
+                if c > 0 and binary[r, c - 1] and labels[r, c - 1] == 0:
+                    labels[r, c - 1] = comp_id
+                    q.append((r, c - 1))
+                if c + 1 < w and binary[r, c + 1] and labels[r, c + 1] == 0:
+                    labels[r, c + 1] = comp_id
+                    q.append((r, c + 1))
+            comp_sizes.append(size)
+
+    chosen = int(labels[sr, sc])
+    if chosen == 0:
+        chosen = int(np.argmax(comp_sizes)) + 1
+    return (labels == chosen).astype(np.uint8)
+
+
+def linear_sum_assignment_min(cost_matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Solve exact minimum-cost rectangular assignment via Kuhn-Munkres in pure NumPy (zero scipy)."""
+    cost = np.asarray(cost_matrix, dtype=np.float64)
+    if cost.ndim != 2:
+        raise ValueError(f"Expected 2D cost_matrix, got {cost.shape}")
+    n_rows, n_cols = cost.shape
+    if n_rows == 0 or n_cols == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    if not np.all(np.isfinite(cost)):
+        raise ValueError("cost_matrix entries must all be finite")
+
+    transposed = False
+    if n_rows > n_cols:
+        cost = cost.T
+        n_rows, n_cols = cost.shape
+        transposed = True
+
+    u = np.zeros(n_rows + 1, dtype=np.float64)
+    v = np.zeros(n_cols + 1, dtype=np.float64)
+    p = np.zeros(n_cols + 1, dtype=np.int64)
+    way = np.zeros(n_cols + 1, dtype=np.int64)
+
+    for i in range(1, n_rows + 1):
+        p[0] = i
+        j0 = 0
+        minv = np.full(n_cols + 1, np.inf, dtype=np.float64)
+        used = np.zeros(n_cols + 1, dtype=bool)
+        row_cost = cost[i - 1]
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = np.inf
+            j1 = 0
+            for j in range(1, n_cols + 1):
+                if not used[j]:
+                    cur = row_cost[j - 1] - u[i0] - v[j] if i0 == i else cost[i0 - 1, j - 1] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_cols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+
+    col_for_row = np.empty(n_rows, dtype=np.int64)
+    for j in range(1, n_cols + 1):
+        if p[j] > 0:
+            col_for_row[p[j] - 1] = j - 1
+
+    rows = np.arange(n_rows, dtype=np.int64)
+    if transposed:
+        order = np.argsort(col_for_row)
+        return col_for_row[order], rows[order]
+    return rows, col_for_row
 
 
 def sample_feature_grid(feature_map: Tensor, coords_xy: Tensor) -> Tensor:
