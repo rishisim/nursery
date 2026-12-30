@@ -49,6 +49,7 @@ class WorldLearnerConfig:
     audio: AudioEncoderConfig | None = None
     game2_visible_ratio: float = 0.10
     detach_pred_target: bool = False
+    detach_a2v_target: bool = True
     detach_audio_target: bool = False
 
 
@@ -232,24 +233,24 @@ class EmbodiedWorldLearner(nn.Module):
             out["loss_inverse"] = F.mse_loss(inv_pred.float(), inv_target.float())
 
         # Game ④: Bidirectional Video <-> Audio latent cross-prediction (no peeking in either direction).
-        if audio_tokens is not None:
+        # Audio -> Video detaches visual targets by default (detach_a2v_target=True) and uses a dedicated
+        # query/output head so 1D mono audio (or placebo/time-shift controls) trains AudioEncoder without
+        # shrinking VisionEncoder's 2D spatial patch representations or polluting Game ①/②'s visual head.
+        if audio_tokens is not None and self.predictor.a2v_out_proj is not None:
             out["h_audio"] = audio_tokens
-            empty_ctx_h = h_past[:, :0, :0, :].reshape(n_clips, 0, h_past.shape[-1])
-            empty_coord = torch.zeros((n_clips, 0), device=frames.device, dtype=torch.long)
-            pred_a2v = self.predictor(
-                ctx_h=empty_ctx_h,
-                ctx_pos_t=empty_coord,
-                ctx_pos_h=empty_coord,
-                ctx_pos_w=empty_coord,
-                action_tokens=null_action_tokens,
+            z_a2v_target = z_target_raw.detach() if self.config.detach_a2v_target else z_target_full
+            pred_a2v = self.predictor.predict_video_from_audio(
+                audio_tokens=audio_tokens,
                 target_pos_t=fut_t_b,
                 target_pos_h=fut_h_b,
                 target_pos_w=fut_w_b,
-                extra_sensory_tokens=audio_tokens,
-                return_pixel_pred=False,
             )
-            out["z_pred_audio_to_video"] = pred_a2v["z_pred"]
-            out["loss_audio_to_video"] = F.mse_loss(pred_a2v["z_pred"].float(), z_target_full.float())
+            out["z_pred_audio_to_video"] = pred_a2v["z_video_pred"]
+            out["loss_audio_to_video"] = F.mse_loss(
+                pred_a2v["z_video_pred"].float(), z_a2v_target.float()
+            )
+        elif audio_tokens is not None:
+            out["h_audio"] = audio_tokens
 
         if audio_targets is not None and self.predictor.audio_out_proj is not None:
             out["z_audio"] = audio_targets
@@ -273,6 +274,11 @@ class EmbodiedWorldLearner(nn.Module):
                 self.predictor.audio_mask_token.float().sum()
                 + sum(p.float().sum() for p in self.predictor.audio_out_proj.parameters())
             )
+            if self.predictor.a2v_mask_token is not None and self.predictor.a2v_out_proj is not None:
+                zero_aud = zero_aud + 0.0 * (
+                    self.predictor.a2v_mask_token.float().sum()
+                    + sum(p.float().sum() for p in self.predictor.a2v_out_proj.parameters())
+                )
             if self.audio_encoder is not None:
                 zero_aud = zero_aud + 0.0 * sum(p.float().sum() for p in self.audio_encoder.parameters())
             out["loss_game1"] = out["loss_game1"] + zero_aud

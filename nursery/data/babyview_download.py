@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -196,19 +197,41 @@ def _stream_download(
         raise
 
 
-def refresh_databrary_access_token(refresh_token: str, *, timeout: int = 30) -> tuple[str, str | None]:
-    """Exchange a Databrary 2.0 refresh_token for a fresh access_token (and optional rotated refresh_token)."""
+def refresh_databrary_access_token(
+    refresh_token: str,
+    *,
+    timeout: int = 30,
+    max_attempts: int = 3,
+) -> tuple[str, str | None]:
+    """Exchange a Databrary 2.0 refresh_token for a fresh access_token (with transient-error retry)."""
     url = f"{DATABRARY_API_BASE}/refresh-token/"
     body = json.dumps({"refresh": refresh_token}).encode("utf-8")
     headers = {**DATABRARY_BROWSER_HEADERS, "Content-Type": "application/json"}
-    req = Request(url, data=body, headers=headers, method="POST")
-    with urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    new_token = payload.get("access") or payload.get("access_token")
-    if not new_token:
-        raise PermissionError("Databrary token refresh response did not include an access token.")
-    new_refresh = payload.get("refresh") or payload.get("refresh_token")
-    return str(new_token), (str(new_refresh) if new_refresh else None)
+    last_exc: Exception | None = None
+    for attempt in range(max(1, int(max_attempts))):
+        try:
+            req = Request(url, data=body, headers=headers, method="POST")
+            with urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            new_token = payload.get("access") or payload.get("access_token")
+            if not new_token:
+                raise PermissionError("Databrary token refresh response did not include an access token.")
+            new_refresh = payload.get("refresh") or payload.get("refresh_token")
+            return str(new_token), (str(new_refresh) if new_refresh else None)
+        except HTTPError as exc:
+            last_exc = exc
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def resolve_databrary_presigned_url(
@@ -381,24 +404,36 @@ class _DatabraryTokenBox:
         self._refresh = refresh_token
         self._access_file = access_token_file
         self._refresh_file = refresh_token_file
+        self._min_remaining_sec = 300.0
+
+    def _do_refresh_locked(self) -> str:
+        if not self._refresh:
+            raise PermissionError("Databrary access_token expired and no refresh_token was provided.")
+        new_access, new_refresh = refresh_databrary_access_token(self._refresh)
+        self._access = new_access
+        _atomic_write_secret(self._access_file, new_access)
+        if new_refresh:
+            self._refresh = new_refresh
+            _atomic_write_secret(self._refresh_file, new_refresh)
+        return self._access
 
     def get(self) -> str:
         with self._lock:
+            if self._refresh and self._min_remaining_sec > 0.0:
+                jwt_info = inspect_jwt_expiry_seconds(self._access)
+                rem = jwt_info.get("remaining_sec")
+                if jwt_info.get("expired") is True or (
+                    isinstance(rem, int | float) and float(rem) < self._min_remaining_sec
+                ):
+                    with contextlib.suppress(Exception):
+                        return self._do_refresh_locked()
             return self._access
 
     def refresh_if_stale(self, failed_token: str) -> str:
         with self._lock:
             if self._access != failed_token:
                 return self._access
-            if not self._refresh:
-                raise PermissionError("Databrary access_token expired and no refresh_token was provided.")
-            new_access, new_refresh = refresh_databrary_access_token(self._refresh)
-            self._access = new_access
-            _atomic_write_secret(self._access_file, new_access)
-            if new_refresh:
-                self._refresh = new_refresh
-                _atomic_write_secret(self._refresh_file, new_refresh)
-            return self._access
+            return self._do_refresh_locked()
 
 
 def _download_databrary_with_retry(
@@ -579,6 +614,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--probe-tier", type=str, default=None, help="Run a safe DMSP-compliant 1-video HTTP diagnostic probe on a tier (e.g. 50%%)")
     parser.add_argument("--compact-transcode", action="store_true", help="Transcode videos after download and keep raw only for #1")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent download/transcode workers (e.g. 4 on compute node)")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Return exit code 0 even when individual asset downloads fail (default fails non-zero so Slurm afterok chains stop).",
+    )
     args = parser.parse_args(argv)
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -757,7 +797,11 @@ def main(argv: list[str] | None = None) -> int:
                                 )
 
     print(json.dumps(stats, indent=2, sort_keys=True))
-    return 1 if stats["blocked"] else 0
+    if stats["blocked"]:
+        return 1
+    if not args.allow_partial and (int(stats["imu_errors"]) > 0 or int(stats["video_errors"]) > 0):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

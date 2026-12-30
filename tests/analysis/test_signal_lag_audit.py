@@ -129,5 +129,8 @@ def test_utterance_classification_talking_face_audit_and_plot(tmp_path: Path):
             "non_naming": audit["non_naming"],
         },
     }
+    import pytest
+
+    pytest.importorskip("matplotlib")
     png = plot_signal_lag_audit(summary, tmp_path / "signal_lag_audit.png")
     assert png.exists() and png.stat().st_size > 10_000

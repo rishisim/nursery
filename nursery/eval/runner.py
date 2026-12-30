@@ -206,16 +206,21 @@ def resolve_common_val_recording_ids(
     video_dir: Path,
     imu_cache_dir: Path | None,
     flow_cache_dir: Path | None,
+    audio_cache_dir: Path | None = None,
     split: str,
     prefix_tier: str,
     stretch_sec: float,
     eval_arms: Sequence[str],
+    eval_audio_arms: Sequence[str] = (),
 ) -> tuple[list[str], str]:
     """Compute the exact cross-arm eligible validation recording intersection and SHA-256 digest."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     tiers = allowed_prefix_tiers(prefix_tier)
     need_imu = any(arm in ("real_imu", "time_shift") for arm in eval_arms) or _dir_has_npy(imu_cache_dir)
     need_flow = any(arm == "optical_flow" for arm in eval_arms) or _dir_has_npy(flow_cache_dir)
+    need_audio = any(arm in ("real_audio", "time_shift") for arm in eval_audio_arms) or (
+        any(arm != "none" for arm in eval_audio_arms) and _dir_has_npy(audio_cache_dir)
+    )
 
     eligible: list[str] = []
     for rec in manifest.get("recordings", []):
@@ -230,12 +235,15 @@ def resolve_common_val_recording_ids(
             continue
         if need_flow and (flow_cache_dir is None or not (flow_cache_dir / f"{uvid}.npy").is_file()):
             continue
+        if need_audio and (audio_cache_dir is None or not (audio_cache_dir / f"{uvid}.npy").is_file()):
+            continue
         eligible.append(uvid)
 
     if not eligible:
         raise RuntimeError(
             f"BabyView validation intersection has 0 eligible recordings for split={split!r}, "
-            f"prefix_tier={prefix_tier!r}, require_imu={need_imu}, require_flow={need_flow}."
+            f"prefix_tier={prefix_tier!r}, require_imu={need_imu}, require_flow={need_flow}, "
+            f"require_audio={need_audio}."
         )
     return eligible, recording_set_digest(eligible)
 
@@ -247,6 +255,7 @@ def build_babyview_val_loader(
     allowed_recording_ids: Sequence[str] | None = None,
     fallback_imu_dir: Path | None = None,
     fallback_flow_dir: Path | None = None,
+    fallback_audio_dir: Path | None = None,
 ) -> tuple[DataLoader[Any], int, str]:
     """Construct a deterministic BabyView validation DataLoader and return ``(loader, n_rec, sha256)``."""
     bv = eval_cfg.babyview
@@ -263,7 +272,7 @@ def build_babyview_val_loader(
         video_dir=paths["video_dir"],
         imu_cache_dir=paths["imu_cache_dir"] or fallback_imu_dir,
         flow_cache_dir=paths["flow_cache_dir"] or fallback_flow_dir,
-        audio_cache_dir=paths["audio_cache_dir"],
+        audio_cache_dir=paths["audio_cache_dir"] or fallback_audio_dir,
         transcript_csv=_if_file(paths["transcript_csv"]),
         tokenizer_json=_if_file(paths["tokenizer_json"]),
         imu_stats_json=_if_file(paths["imu_stats_json"]),
@@ -541,17 +550,19 @@ def _discover_unique_checkpoints(targets: Sequence[Path], *, all_checkpoints: bo
 def _prepare_common_babyview_val(
     eval_cfg: EvalConfig,
     ckpt_metas: Sequence[ExperimentConfig],
-) -> tuple[list[str] | None, Path | None, Path | None]:
+) -> tuple[list[str] | None, Path | None, Path | None, Path | None]:
     bv = eval_cfg.babyview
     common_val_ids: list[str] | None = None
     ref_imu: Path | None = None
     ref_flow: Path | None = None
+    ref_audio: Path | None = None
     if bv.enabled and ckpt_metas:
         all_resolved = [_resolve_babyview_paths(eval_cfg, cfg) for cfg in ckpt_metas]
         ref_manifest = next((p["manifest_path"] for p in all_resolved if p["manifest_path"] is not None), None)
         ref_video = next((p["video_dir"] for p in all_resolved if p["video_dir"] is not None), None)
         ref_imu = next((p["imu_cache_dir"] for p in all_resolved if p["imu_cache_dir"] is not None), None)
         ref_flow = next((p["flow_cache_dir"] for p in all_resolved if p["flow_cache_dir"] is not None), None)
+        ref_audio = next((p["audio_cache_dir"] for p in all_resolved if p["audio_cache_dir"] is not None), None)
         if bv.enforce_common_recordings:
             if ref_manifest is None or ref_video is None:
                 raise ValueError("BabyView validation requires both manifest_path and video_dir (or staging_root).")
@@ -560,12 +571,14 @@ def _prepare_common_babyview_val(
                 video_dir=ref_video,
                 imu_cache_dir=ref_imu,
                 flow_cache_dir=ref_flow,
+                audio_cache_dir=ref_audio,
                 split=bv.split,
                 prefix_tier=bv.prefix_tier,
                 stretch_sec=max(cfg.data.stretch_sec for cfg in ckpt_metas),
                 eval_arms=[bv.control_arm or cfg.data.control_arm for cfg in ckpt_metas],
+                eval_audio_arms=[cfg.data.audio_arm for cfg in ckpt_metas],
             )
-    return common_val_ids, ref_imu, ref_flow
+    return common_val_ids, ref_imu, ref_flow, ref_audio
 
 
 def _write_eval_outputs(
@@ -668,7 +681,7 @@ def run_vision_evaluation(
         experiment_config_from_dict(json.loads((p / "meta.json").read_text(encoding="utf-8"))["config"])
         for p in ckpt_paths
     ]
-    common_val_ids, ref_imu, ref_flow = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
+    common_val_ids, ref_imu, ref_flow, ref_audio = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
 
     all_rows: list[dict[str, Any]] = []
     targets_summary: list[dict[str, str]] = []
@@ -692,6 +705,7 @@ def run_vision_evaluation(
                     allowed_recording_ids=common_val_ids,
                     fallback_imu_dir=ref_imu,
                     fallback_flow_dir=ref_flow,
+                    fallback_audio_dir=ref_audio,
                 )
                 res_bv = evaluate_babyview_validation(
                     loaded_full,
@@ -869,7 +883,7 @@ def run_language_evaluation(
         experiment_config_from_dict(json.loads((p / "meta.json").read_text(encoding="utf-8"))["config"])
         for p in ckpt_paths
     ]
-    common_val_ids, ref_imu, ref_flow = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
+    common_val_ids, ref_imu, ref_flow, ref_audio = _prepare_common_babyview_val(eval_cfg, ckpt_metas)
 
     all_rows: list[dict[str, Any]] = []
     targets_summary: list[dict[str, str]] = []
@@ -890,6 +904,7 @@ def run_language_evaluation(
                 allowed_recording_ids=common_val_ids,
                 fallback_imu_dir=ref_imu,
                 fallback_flow_dir=ref_flow,
+                fallback_audio_dir=ref_audio,
             )
             res_bv = evaluate_babyview_validation(
                 loaded_full,

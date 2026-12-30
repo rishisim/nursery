@@ -879,6 +879,12 @@ def test_stage2_no_dustbin_and_audio_configs_and_auto_resume_collision_guard(tmp
             REPO / "configs" / "stage2_joint.yaml",
             overrides={"data": {"audio_arm": "real_audio"}},
         )
+    # Reject audio_enabled=True when both Game 4 weights are left at 0.0.
+    with pytest.raises(ValueError, match="audio_to_video_weight"):
+        load_experiment_config(
+            REPO / "configs" / "stage2_joint.yaml",
+            overrides={"data": {"audio_arm": "real_audio"}, "model": {"audio_enabled": True}},
+        )
 
     from scripts.train import _verify_resume_compatibility
 

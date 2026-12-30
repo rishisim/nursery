@@ -120,9 +120,14 @@ class WorldPredictor(nn.Module):
                 nn.Linear(c.pred_dim, 2 * c.action_channels, bias=True),
             )
 
+        self.a2v_mask_token: nn.Parameter | None = None
+        self.a2v_out_proj: nn.Linear | None = None
         self.audio_mask_token: nn.Parameter | None = None
         self.audio_out_proj: nn.Linear | None = None
         if c.use_audio_prediction:
+            self.a2v_mask_token = nn.Parameter(torch.zeros(1, 1, c.pred_dim))
+            nn.init.trunc_normal_(self.a2v_mask_token, std=0.02)
+            self.a2v_out_proj = nn.Linear(c.pred_dim, c.proj_dim, bias=False)
             self.audio_mask_token = nn.Parameter(torch.zeros(1, 1, c.pred_dim))
             nn.init.trunc_normal_(self.audio_mask_token, std=0.02)
             self.audio_out_proj = nn.Linear(c.pred_dim, c.audio_proj_dim, bias=False)
@@ -264,6 +269,58 @@ class WorldPredictor(nn.Module):
         frame_pool = h_dense.mean(dim=2)  # (B, K, D_v)
         pairs = torch.cat([frame_pool[:, :-1], frame_pool[:, 1:]], dim=-1)
         return self.inverse_head(pairs)
+
+    def predict_video_from_audio(
+        self,
+        *,
+        audio_tokens: Tensor,
+        target_pos_t: Tensor,
+        target_pos_h: Tensor,
+        target_pos_w: Tensor,
+    ) -> dict[str, Tensor]:
+        """Game ④ (Audio -> Video): predict future visual patch latents from audio alone (zero visual input).
+
+        Uses dedicated ``a2v_mask_token`` and ``a2v_out_proj`` so zero-vision unconditional
+        queries never pollute Game ①/②'s visual ``mask_token`` or ``out_proj``.
+        """
+        if self.a2v_mask_token is None or self.a2v_out_proj is None:
+            raise RuntimeError("Audio prediction head is disabled (use_audio_prediction=False)")
+        n_target = int(target_pos_t.shape[1])
+        if n_target <= 0:
+            raise ValueError("predict_video_from_audio requires at least one target token")
+
+        bsz, n_aud, _ = audio_tokens.shape
+        device = audio_tokens.device
+
+        aud_tok = audio_tokens + self.extra_sensory_type_embed
+        vid_queries = self.a2v_mask_token.expand(bsz, n_target, -1)
+        vid_queries = vid_queries + 0.0 * self.action_type_embed + 0.0 * self.mask_token
+
+        tgt_t_f = target_pos_t.to(dtype=torch.float32)
+        max_t = tgt_t_f.amax(dim=1, keepdim=True)
+        aud_t = torch.linspace(0.0, 1.0, n_aud, device=device, dtype=torch.float32).unsqueeze(0) * max_t
+        aud_hw = torch.zeros((bsz, n_aud), device=device, dtype=torch.long)
+
+        pos_t = torch.cat([aud_t, tgt_t_f], dim=1)
+        pos_h = torch.cat([aud_hw, target_pos_h], dim=1)
+        pos_w = torch.cat([aud_hw, target_pos_w], dim=1)
+        non_spatial_mask = torch.cat(
+            [
+                torch.ones((bsz, n_aud), device=device, dtype=torch.bool),
+                torch.zeros((bsz, n_target), device=device, dtype=torch.bool),
+            ],
+            dim=1,
+        )
+
+        rope = self.rope_3d(pos_t, pos_h, pos_w, non_spatial_mask=non_spatial_mask)
+        x = torch.cat([aud_tok, vid_queries], dim=1)
+        for blk in self.blocks:
+            x = blk(x, rope=rope, attn_mask=None)
+        x = self.final_norm(x)
+
+        h_vid_pred = x[:, -n_target:]
+        z_vid_pred = self.a2v_out_proj(h_vid_pred)
+        return {"z_video_pred": z_vid_pred, "h_video_pred": h_vid_pred}
 
     def predict_audio_from_video(
         self,

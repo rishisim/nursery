@@ -74,7 +74,7 @@ def compute_track3_ramp(step: int, *, start_step: int, end_step: int) -> float:
     return float(step - start_step) / float(end_step - start_step)
 
 
-_NO_DECAY_TOKEN_PARAMS = frozenset({"mask_token", "null_tokens", "audio_mask_token"})
+_NO_DECAY_TOKEN_PARAMS = frozenset({"mask_token", "null_tokens", "a2v_mask_token", "audio_mask_token"})
 
 
 def build_param_groups(modules: list[nn.Module], weight_decay: float) -> list[dict[str, Any]]:
@@ -315,8 +315,18 @@ class Trainer:
 
         if "z_audio" in out:
             z_aud = out["z_audio"]
-            loss_aud_sig = self.sigreg(z_aud.unsqueeze(1), batch_scale=sigreg_scale)
+            loss_aud_sig = self.sigreg(z_aud, batch_scale=sigreg_scale)
             total = total + lc.sigreg_weight * loss_aud_sig
+            if "h_audio" in out:
+                aud_sadl_out = self.sadl(
+                    out["h_audio"],
+                    z_aud,
+                    output_loss=loss_aud_sig,
+                    collapse_ref=self.sigreg.collapse_reference(z_aud, batch_scale=sigreg_scale),
+                )
+                total = total + aud_sadl_out["loss"]
+                metrics["loss_audio_sadl"] = _safe_float(aud_sadl_out["loss"])
+                metrics["audio_sadl_supply_h"] = _safe_float(aud_sadl_out["supply_h"])
             z_aud_det = z_aud.detach().float()
             aud_std = (
                 z_aud_det.std(dim=0, unbiased=False).mean()

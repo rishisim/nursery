@@ -332,3 +332,100 @@ def test_databrary_jwt_expiry_and_dmsp_safe_tier_probe(tmp_path: Path, monkeypat
     assert "SECRET_USER_999" not in serialized
     assert "SECRET_SIGNATURE" not in serialized
     assert "99999" not in serialized
+
+
+def test_databrary_proactive_token_box_refresh_and_nonzero_exit_on_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from nursery.data import babyview_download as bdl
+
+    def _make_jwt(exp_epoch: float, tag: str) -> str:
+        hdr = base64.urlsafe_b64encode(b'{"alg":"HS256"}').decode("ascii").rstrip("=")
+        pld = (
+            base64.urlsafe_b64encode(json.dumps({"exp": exp_epoch, "tag": tag}).encode("utf-8"))
+            .decode("ascii")
+            .rstrip("=")
+        )
+        return f"{hdr}.{pld}.sig"
+
+    import time
+
+    expiring = _make_jwt(time.time() + 30.0, "old")
+    fresh = _make_jwt(time.time() + 28800.0, "fresh")
+    acc_file = tmp_path / "databrary_token"
+    ref_file = tmp_path / "databrary_refresh_token"
+    acc_file.write_text(expiring + "\n", encoding="utf-8")
+    ref_file.write_text("refresh_v1\n", encoding="utf-8")
+
+    refresh_calls = 0
+
+    def _fake_refresh(rtok: str, **_kwargs):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        assert rtok == "refresh_v1"
+        return fresh, "refresh_v2"
+
+    monkeypatch.setattr(bdl, "refresh_databrary_access_token", _fake_refresh)
+    box = bdl._DatabraryTokenBox(
+        expiring,
+        "refresh_v1",
+        access_token_file=acc_file,
+        refresh_token_file=ref_file,
+    )
+    assert box.get() == fresh
+    assert refresh_calls == 1
+    assert acc_file.read_text(encoding="utf-8").strip() == fresh
+    assert ref_file.read_text(encoding="utf-8").strip() == "refresh_v2"
+    # Second call uses cached fresh JWT without hitting refresh endpoint again.
+    assert box.get() == fresh
+    assert refresh_calls == 1
+
+    # Verify main() returns non-zero on video download failures unless --allow-partial is passed!
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "recordings": [
+                    {
+                        "unique_video_id": "recFAIL001",
+                        "prefix_tier": "50%",
+                        "databrary_source_link": "https://databrary.org/volume/1882/session/1/file/2",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fail_resolve(_link: str, _tok: str, *, timeout: int = 30) -> str:
+        raise OSError(f"simulated failure {timeout}")
+
+    monkeypatch.setattr(bdl, "resolve_databrary_presigned_url", _fail_resolve)
+    monkeypatch.setattr(bdl.time, "sleep", lambda _s: None)
+
+    rc_strict = bdl.main(
+        [
+            "--manifest",
+            str(manifest_p),
+            "--staging-root",
+            str(tmp_path / "staging"),
+            "--skip-redivis",
+            "--databrary-token-file",
+            str(acc_file),
+        ]
+    )
+    assert rc_strict == 1
+
+    rc_partial = bdl.main(
+        [
+            "--manifest",
+            str(manifest_p),
+            "--staging-root",
+            str(tmp_path / "staging"),
+            "--skip-redivis",
+            "--databrary-token-file",
+            str(acc_file),
+            "--allow-partial",
+        ]
+    )
+    assert rc_partial == 0

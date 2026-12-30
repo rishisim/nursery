@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
 import torch
+
+h5py = pytest.importorskip("h5py")
 
 from nursery.eval.checkpoints import load_checkpoint, wrap_vision_backbone
 from nursery.eval.segmentation import (

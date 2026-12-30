@@ -330,7 +330,7 @@ def test_babyview_missing_video_dir_raises_clean_value_error(tmp_path: Path) -> 
 
 
 def test_eval_vision_cli_stereo_spelke_physics_and_phase_a_cleanup(tmp_path: Path, monkeypatch) -> None:
-    import h5py
+    h5py = pytest.importorskip("h5py")
 
     run_dir = tmp_path / "arm_full_suite"
     trainer = Trainer(_tiny_exp_config(control_arm="real_imu", height=64, width=64), device=torch.device("cpu"))

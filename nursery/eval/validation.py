@@ -149,6 +149,7 @@ def _measure_action_counterfactuals(
     grid_h: int,
     grid_w: int,
     amp_enabled: bool,
+    extra_sensory_tokens: Tensor | None = None,
     prev_action_flat: Tensor | None = None,
 ) -> dict[str, float]:
     """Compare Game ① forward MSE under matched, zero, and cross-stretch shuffled actions."""
@@ -193,6 +194,7 @@ def _measure_action_counterfactuals(
                 target_pos_t=fut_t_b,
                 target_pos_h=fut_h_b,
                 target_pos_w=fut_w_b,
+                extra_sensory_tokens=extra_sensory_tokens,
                 return_pixel_pred=False,
             )
         return float(F.mse_loss(pred["z_pred"].float(), z_target.float()).item())
@@ -392,6 +394,25 @@ def evaluate_babyview_validation(
             _add_weighted("loss_audio_to_video", float(out["loss_audio_to_video"].float().item()), clip_w)
         if "loss_video_to_audio" in out:
             _add_weighted("loss_video_to_audio", float(out["loss_video_to_audio"].float().item()), clip_w)
+        if "z_audio" in out:
+            z_aud = out["z_audio"]
+            aud_sig_gen = torch.Generator(device=device).manual_seed(cfg.seed + batch_idx * 1009 + 61)
+            loss_aud_sig = sigreg(z_aud, generator=aud_sig_gen, batch_scale=sigreg_scale)
+            _add_weighted("loss_audio_sigreg", float(loss_aud_sig.float().item()), clip_w)
+            if "h_audio" in out:
+                aud_sadl_gen = torch.Generator(device=device).manual_seed(cfg.seed + batch_idx * 1009 + 73)
+                aud_sadl = sadl(
+                    out["h_audio"],
+                    z_aud,
+                    output_loss=loss_aud_sig,
+                    collapse_ref=sigreg.collapse_reference(z_aud, batch_scale=sigreg_scale),
+                    generator=aud_sadl_gen,
+                )
+                _add_weighted("loss_audio_sadl", float(aud_sadl["loss"].float().item()), clip_w)
+                _add_weighted("audio_sadl_supply_h", float(aud_sadl["supply_h"].float().item()), clip_w)
+            if z_aud.shape[0] >= 2:
+                aud_std = float(z_aud.detach().float().std(dim=0, unbiased=False).mean().item())
+                _add_weighted("audio_z_std", aud_std, clip_w)
         if "lm_loss" in out and learner.language is not None and "utt_tokens" in batch:
             n_lm_tok = _count_valid_lm_tokens(
                 batch["utt_tokens"],
@@ -455,6 +476,7 @@ def evaluate_babyview_validation(
             grid_h=grid_h,
             grid_w=grid_w,
             amp_enabled=amp_enabled,
+            extra_sensory_tokens=out.get("h_audio"),
             prev_action_flat=prev_action_flat,
         )
         prev_action_flat = action_flat.detach()[:m_clips].clone()

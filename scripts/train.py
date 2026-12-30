@@ -19,7 +19,7 @@ from nursery.data.stretch_dataset import (
     configure_worker_threads,
     resolve_tier_cache_paths,
 )
-from nursery.training.config import load_experiment_config
+from nursery.training.config import _load_yaml_with_inheritance, load_experiment_config
 from nursery.training.distributed import (
     destroy_distributed,
     init_distributed,
@@ -220,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pixel-anchor-weight", type=float, default=None)
     parser.add_argument("--use-inverse-head", action="store_true", help="Enable Pilot Check 2 Game ③ inverse head.")
     parser.add_argument("--inverse-weight", type=float, default=None)
+    parser.add_argument("--audio-to-video-weight", type=float, default=None)
+    parser.add_argument("--video-to-audio-weight", type=float, default=None)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument(
         "--auto-resume",
@@ -241,6 +243,18 @@ def main(argv: list[str] | None = None) -> int:
             overrides["loss"]["video_to_audio_weight"] = 0.0
         else:
             overrides["model"]["audio_enabled"] = True
+            if args.audio_to_video_weight is None and args.video_to_audio_weight is None:
+                base_loss = _load_yaml_with_inheritance(Path(args.config)).get("loss", {})
+                if (
+                    float(base_loss.get("audio_to_video_weight", 0.0)) <= 0.0
+                    and float(base_loss.get("video_to_audio_weight", 0.0)) <= 0.0
+                ):
+                    overrides["loss"]["audio_to_video_weight"] = 0.5
+                    overrides["loss"]["video_to_audio_weight"] = 0.5
+    if args.audio_to_video_weight is not None:
+        overrides["loss"]["audio_to_video_weight"] = float(args.audio_to_video_weight)
+    if args.video_to_audio_weight is not None:
+        overrides["loss"]["video_to_audio_weight"] = float(args.video_to_audio_weight)
     if args.prefix_tier is not None:
         overrides["data"]["prefix_tier"] = args.prefix_tier
     if args.seed is not None:

@@ -106,6 +106,7 @@ class ModelConfig:
     audio_conv_dim: int = 192
     audio_tokens: int = 8
     audio_proj_dim: int = 384
+    detach_a2v_target: bool = True
     detach_audio_target: bool = False
 
     language_enabled: bool = False
@@ -188,6 +189,7 @@ class ModelConfig:
             audio=audio_cfg,
             game2_visible_ratio=self.game2_visible_ratio,
             detach_pred_target=self.detach_pred_target,
+            detach_a2v_target=self.detach_a2v_target,
             detach_audio_target=self.detach_audio_target,
         )
 
@@ -293,10 +295,18 @@ class ExperimentConfig:
             raise ValueError("pixel_anchor_weight > 0 requires model.use_pixel_anchor=True")
         if self.loss.inverse_weight > 0.0 and not self.model.use_inverse_head:
             raise ValueError("inverse_weight > 0 requires model.use_inverse_head=True")
+        if self.loss.audio_to_video_weight < 0.0 or self.loss.video_to_audio_weight < 0.0:
+            raise ValueError("audio_to_video_weight and video_to_audio_weight must be >= 0")
         if (self.loss.audio_to_video_weight > 0.0 or self.loss.video_to_audio_weight > 0.0) and (
             not self.model.audio_enabled
         ):
             raise ValueError("audio_to_video_weight/video_to_audio_weight > 0 requires model.audio_enabled=True")
+        if self.model.audio_enabled and not (
+            self.loss.audio_to_video_weight > 0.0 or self.loss.video_to_audio_weight > 0.0
+        ):
+            raise ValueError(
+                "model.audio_enabled=True requires audio_to_video_weight > 0 or video_to_audio_weight > 0"
+            )
         if self.model.audio_enabled and self.data.audio_arm == "none":
             raise ValueError("model.audio_enabled=True requires data.audio_arm != 'none'")
         if self.data.audio_arm != "none" and not self.model.audio_enabled:
